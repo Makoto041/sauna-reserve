@@ -11,4 +11,4 @@ import { initializeApp } from "firebase-admin/app";
 initializeApp();
 
 // Export functions
-export { lineWebhook, watchScheduler } from "./handlers/index.js";
+export { lineWebhook, watchScheduler, x2dScheduler } from "./handlers/index.js";

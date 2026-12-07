@@ -5,3 +5,7 @@ export * from "./firestore.js";
 export * from "./line.js";
 export * from "./messages.js";
 export * from "./watch.js";
+export * from "./x2dFirestore.js";
+export * from "./x2dMessages.js";
+export * from "./x2dPage.js";
+export * from "./x2dWatch.js";

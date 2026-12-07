@@ -110,6 +110,17 @@ export const MUTATING_COMMANDS: ReadonlySet<Command["kind"]> = new Set([
 ]);
 
 /**
+ * X2D commands reserved for the registered user, for the same reason.
+ * `x2dTest` changes nothing, but it makes the bot fetch the store on demand.
+ */
+export const X2D_OWNER_COMMANDS: ReadonlySet<Command["kind"]> = new Set([
+  "x2dStart",
+  "x2dStop",
+  "x2dInterval",
+  "x2dTest",
+]);
+
+/**
  * Splits requested dates into ones still worth monitoring and ones already
  * gone. An explicit year ("2020/1/1") or a date picker built on an earlier day
  * can both hand us a past date, which the scheduler would only prune later.
@@ -147,6 +158,13 @@ export type Command =
   | { kind: "intervalOutOfRange" }
   | { kind: "night"; on: boolean }
   | { kind: "badDate" }
+  /** X2D Combo restock watch — independent of the sauna watch above. */
+  | { kind: "x2dStatus" }
+  | { kind: "x2dStart" }
+  | { kind: "x2dStop" }
+  | { kind: "x2dTest" }
+  | { kind: "x2dInterval"; minutes: number }
+  | { kind: "x2dHelp" }
   | { kind: "unknown" };
 
 const KEYWORDS: Record<string, Command> = {
@@ -181,6 +199,50 @@ const KEYWORDS: Record<string, Command> = {
   "24時間監視": { kind: "night", on: false },
 };
 
+const X2D_SUBCOMMANDS: Record<string, Command> = {
+  "": { kind: "x2dStatus" },
+  状態: { kind: "x2dStatus" },
+  status: { kind: "x2dStatus" },
+  開始: { kind: "x2dStart" },
+  監視開始: { kind: "x2dStart" },
+  on: { kind: "x2dStart" },
+  start: { kind: "x2dStart" },
+  停止: { kind: "x2dStop" },
+  監視停止: { kind: "x2dStop" },
+  off: { kind: "x2dStop" },
+  stop: { kind: "x2dStop" },
+  テスト: { kind: "x2dTest" },
+  確認: { kind: "x2dTest" },
+  test: { kind: "x2dTest" },
+};
+
+/**
+ * Resolves the "X2D ..." family. Everything for the printer watch sits behind
+ * that prefix so it can never be mistaken for a sauna command (a bare 「開始」
+ * still starts the sauna watch, exactly as before).
+ *
+ * @returns null when the text is not an X2D command at all
+ */
+function resolveX2dCommand(rawText: string): Command | null {
+  // NFKC folds full-width "Ｘ２Ｄ" and the ideographic space.
+  const match = rawText.normalize("NFKC").match(/^x2d(?:\s+|$|(?=[^a-z0-9]))(.*)$/i);
+  if (!match) {
+    return null;
+  }
+  const rest = match[1].trim().toLowerCase();
+  if (Object.hasOwn(X2D_SUBCOMMANDS, rest)) {
+    return X2D_SUBCOMMANDS[rest];
+  }
+  const interval = rest.match(/^(?:間隔\s*)?(\d+)\s*分?$/);
+  if (interval) {
+    const minutes = parseInt(interval[1], 10);
+    return minutes >= MIN_INTERVAL_MINUTES && minutes <= MAX_INTERVAL_MINUTES
+      ? { kind: "x2dInterval", minutes }
+      : { kind: "x2dHelp" };
+  }
+  return { kind: "x2dHelp" };
+}
+
 /**
  * Maps a typed message to a command.
  *
@@ -188,6 +250,11 @@ const KEYWORDS: Record<string, Command> = {
  * @param today - Today's date in JST
  */
 export function resolveCommand(rawText: string, today: string): Command {
+  const x2d = resolveX2dCommand(rawText);
+  if (x2d) {
+    return x2d;
+  }
+
   // hasOwn, not a bare lookup: "constructor" and "__proto__" would otherwise
   // resolve through the prototype chain into a bogus command object.
   const key = rawText.toLowerCase();

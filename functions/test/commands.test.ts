@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   MUTATING_COMMANDS,
+  X2D_OWNER_COMMANDS,
   parseDate,
   splitPastDates,
   parseMultipleDates,
@@ -220,5 +221,65 @@ describe("MUTATING_COMMANDS", () => {
   it("does not block registration, which is the deliberate takeover path", () => {
     expect(MUTATING_COMMANDS.has("register")).toBe(false);
     expect(MUTATING_COMMANDS.has("follow")).toBe(false);
+  });
+});
+
+describe("X2D commands", () => {
+  const kind = (text: string) => resolveCommand(text, TODAY).kind;
+
+  it("shows the status for a bare X2D, in any letter case or width", () => {
+    for (const text of ["X2D", "x2d", "Ｘ２Ｄ", "X2D 状態", "x2d status"]) {
+      expect(kind(text)).toBe("x2dStatus");
+    }
+  });
+
+  it("starts and stops with or without a space", () => {
+    for (const text of ["X2D 開始", "X2D開始", "x2d on", "X2D　開始", "X2D 監視開始"]) {
+      expect(kind(text)).toBe("x2dStart");
+    }
+    for (const text of ["X2D 停止", "X2D停止", "x2d off", "x2d stop"]) {
+      expect(kind(text)).toBe("x2dStop");
+    }
+  });
+
+  it("runs a live test", () => {
+    for (const text of ["X2D テスト", "X2Dテスト", "x2d test", "X2D 確認"]) {
+      expect(kind(text)).toBe("x2dTest");
+    }
+  });
+
+  it("sets the interval within 1-60 minutes", () => {
+    expect(resolveCommand("X2D 1分", TODAY)).toEqual({ kind: "x2dInterval", minutes: 1 });
+    expect(resolveCommand("X2D 間隔 5", TODAY)).toEqual({ kind: "x2dInterval", minutes: 5 });
+    expect(kind("X2D 0分")).toBe("x2dHelp");
+    expect(kind("X2D 90分")).toBe("x2dHelp");
+  });
+
+  it("answers anything else after the prefix with the X2D help", () => {
+    expect(kind("X2D って何?")).toBe("x2dHelp");
+  });
+
+  it("leaves every existing sauna command exactly as it was", () => {
+    expect(kind("開始")).toBe("start");
+    expect(kind("停止")).toBe("stop");
+    expect(kind("状態")).toBe("status");
+    expect(kind("5分")).toBe("interval");
+    expect(kind("登録")).toBe("register");
+    expect(kind("使い方")).toBe("help");
+    expect(kind("削除")).toBe("delmenu");
+    expect(kind("夜間停止")).toBe("night");
+    expect(resolveCommand("8/23", TODAY)).toEqual({ kind: "add", dates: ["2026-08-23"] });
+    // Text that merely starts with the same letters is not an X2D command.
+    expect(kind("x2dx")).toBe("unknown");
+  });
+
+  it("reserves changes and live fetches for the registered user", () => {
+    expect([...X2D_OWNER_COMMANDS].sort()).toEqual([
+      "x2dInterval",
+      "x2dStart",
+      "x2dStop",
+      "x2dTest",
+    ]);
+    expect(X2D_OWNER_COMMANDS.has("x2dStatus")).toBe(false);
   });
 });

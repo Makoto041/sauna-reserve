@@ -74,6 +74,41 @@ try {
   process.exit(1);
 }
 
+// The X2D restock messages live in their own module of the same build.
+const x2d = await import(
+  pathToFileURL(resolve(here, "../functions/lib/lib/x2dMessages.js")).href
+);
+
+/** A reading of the X2D product page, as lib/x2dPage.ts produces it. */
+const x2dObservation = (overrides = {}) => ({
+  kind: "known",
+  availability: "orderable",
+  skuId: "764024199424598017",
+  skuCode: "X2D-GIFT2",
+  variantName: "X2D AMS Combo",
+  priceYen: 144000,
+  listPriceYen: 165000,
+  taxIncluded: true,
+  restockEtaMs: null,
+  shipEtdMs: null,
+  saleStartMs: null,
+  preorderLabel: null,
+  shippingNote: "日本国内倉庫から2～3営業日以内出荷",
+  link: {
+    url: "https://jp.store.bambulab.com/products/x2d?id=764024199424598017",
+    deepLink: true,
+  },
+  warnings: [],
+  evidence: {
+    isSoldOut: false,
+    addFlag: true,
+    preSale: "none",
+    jsonLdAvailability: "InStock",
+  },
+  ...overrides,
+});
+const x2dCheckedAt = Date.parse("2026-12-10T03:12:00+09:00");
+
 const slot = (time, marker, seats) => ({ time, marker, seats });
 
 const status = {
@@ -146,6 +181,51 @@ const CASES = {
     manyDates.map((date) => ({ date, slots: [slot("12:00", "●", "4人")] }))
   ),
   "text reply": messages.textReply("テスト", true),
+  "x2d restock": x2d.x2dRestockMessage(x2dObservation(), x2dCheckedAt),
+  "x2d restock (over budget)": x2d.x2dRestockMessage(
+    x2dObservation({ priceYen: 150000 }),
+    x2dCheckedAt
+  ),
+  "x2d restock (pre-order)": x2d.x2dRestockMessage(
+    x2dObservation({
+      availability: "preorder",
+      preorderLabel: "予約販売",
+      shipEtdMs: 1798473599000,
+    }),
+    x2dCheckedAt
+  ),
+  "x2d restock (plain link, warnings, price unclear)": x2d.x2dRestockMessage(
+    x2dObservation({
+      priceYen: null,
+      skuCode: null,
+      shippingNote: null,
+      link: {
+        url: "https://jp.store.bambulab.com/products/x2d",
+        deepLink: false,
+      },
+      warnings: ["SKUが参考値 X2D-GIFT2 と異なります（記載なし）。構成を確認してください。"],
+    }),
+    x2dCheckedAt
+  ),
+  "x2d restock (price drop)": x2d.x2dRestockMessage(
+    x2dObservation(),
+    x2dCheckedAt,
+    { reason: "price_drop" }
+  ),
+  "x2d test card": x2d.x2dRestockMessage(
+    x2dObservation({ availability: "sold_out", restockEtaMs: 1796831999000 }),
+    x2dCheckedAt,
+    { test: true }
+  ),
+  "x2d status": x2d.x2dStatusMessage(
+    { enabled: true, intervalMinutes: 2, updatedAt: 0 },
+    { checkedAt: x2dCheckedAt, lastOutcome: "sold_out" },
+    x2dCheckedAt
+  ),
+  "x2d degraded": x2d.x2dDegradedMessage(
+    "blocked: access was refused (HTTP 403)",
+    x2dCheckedAt
+  ),
 };
 
 let failures = 0;

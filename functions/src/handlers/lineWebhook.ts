@@ -41,8 +41,20 @@ import {
   resolveCommand,
   splitPastDates,
   MUTATING_COMMANDS,
+  X2D_OWNER_COMMANDS,
   MIN_INTERVAL_MINUTES,
   MAX_INTERVAL_MINUTES,
+  X2D_TARGET,
+  describeObservation,
+  fetchX2dObservation,
+  getX2dConfig,
+  getX2dState,
+  setX2dEnabled,
+  setX2dIntervalMinutes,
+  x2dQuickReply,
+  x2dRestockMessage,
+  x2dStatusMessage,
+  x2dTextReply,
   type Command,
 } from "../lib/index.js";
 
@@ -67,13 +79,21 @@ async function buildStatusMessage(): Promise<LineMessage> {
   });
 }
 
+async function buildX2dStatusMessage(): Promise<LineMessage> {
+  const [config, state] = await Promise.all([getX2dConfig(), getX2dState()]);
+  return x2dStatusMessage(config, state, Date.now());
+}
+
 /** Runs a command and returns the messages to reply with. */
 async function execute(
   command: Command,
   userId: string,
   today: string
 ): Promise<LineMessage[]> {
-  if (MUTATING_COMMANDS.has(command.kind)) {
+  if (
+    MUTATING_COMMANDS.has(command.kind) ||
+    X2D_OWNER_COMMANDS.has(command.kind)
+  ) {
     const owner = await getLineTarget();
     if (owner?.userId && owner.userId !== userId) {
       logger.info("Refused a config change from a non-owner", {
@@ -263,6 +283,77 @@ async function execute(
           "日付を読み取れませんでした。\n例: 「削除 1/15」「削除 2027/1/15」\n\n「削除」だけ送ると一覧から選べます。",
           config?.enabled ?? false,
           today
+        ),
+      ];
+    }
+
+    /* -------------------------------------------------------------- *
+     * X2D Combo restock watch. Reads and writes x2d/* only, so the
+     * sauna settings above are never affected by these.
+     * -------------------------------------------------------------- */
+
+    case "x2dStatus":
+      return [await buildX2dStatusMessage()];
+
+    case "x2dStart": {
+      if (Date.now() >= X2D_TARGET.deadlineMs) {
+        return [
+          x2dTextReply(
+            "X2Dの監視期間（セール終了まで）は過ぎているため、開始できません。",
+            false
+          ),
+        ];
+      }
+      await setX2dEnabled(true);
+      logger.info("X2D monitoring enabled");
+      return [await buildX2dStatusMessage()];
+    }
+
+    case "x2dStop": {
+      await setX2dEnabled(false);
+      logger.info("X2D monitoring disabled");
+      return [await buildX2dStatusMessage()];
+    }
+
+    case "x2dInterval": {
+      await setX2dIntervalMinutes(command.minutes);
+      logger.info("X2D interval updated", { minutes: command.minutes });
+      return [await buildX2dStatusMessage()];
+    }
+
+    case "x2dTest": {
+      // Reads the store right now and shows the result with the real link.
+      // Nothing is stored, so this cannot use up the real notification.
+      const observation = await fetchX2dObservation();
+      const config = await getX2dConfig();
+      const enabled = config?.enabled ?? false;
+      const summary = x2dTextReply(
+        `【X2D テスト】いまの公式ページの判定:\n${describeObservation(observation)}`,
+        enabled
+      );
+      if (observation.kind !== "known") {
+        return [summary];
+      }
+      // LINE only shows the quick replies of the last message.
+      return [
+        summary,
+        {
+          ...x2dRestockMessage(observation, Date.now(), { test: true }),
+          quickReply: x2dQuickReply(enabled),
+        },
+      ];
+    }
+
+    case "x2dHelp": {
+      const config = await getX2dConfig();
+      return [
+        x2dTextReply(
+          "X2D監視のコマンド:\n" +
+            "「X2D」状態を表示\n" +
+            "「X2D 開始」「X2D 停止」\n" +
+            "「X2D テスト」いまの判定と通知の見本\n" +
+            `「X2D 2分」確認間隔（${MIN_INTERVAL_MINUTES}〜${MAX_INTERVAL_MINUTES}分）`,
+          config?.enabled ?? false
         ),
       ];
     }

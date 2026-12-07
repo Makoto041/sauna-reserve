@@ -55,17 +55,30 @@ export function verifySignature(
   return crypto.timingSafeEqual(expected, received);
 }
 
+/** A non-2xx answer from the Messaging API, with its status preserved. */
+export class LineApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+    this.name = "LineApiError";
+  }
+}
+
 async function callLineApi(
   accessToken: string,
   path: string,
   payload: unknown,
-  label: string
+  label: string,
+  extraHeaders: Record<string, string> = {}
 ): Promise<void> {
   const response = await fetch(`${LINE_API_BASE}${path}`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${accessToken}`,
+      ...extraHeaders,
     },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -73,7 +86,10 @@ async function callLineApi(
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`LINE ${label} failed: ${response.status} - ${errorText}`);
+    throw new LineApiError(
+      `LINE ${label} failed: ${response.status} - ${errorText}`,
+      response.status
+    );
   }
 }
 
@@ -97,22 +113,36 @@ export async function replyMessage(
   );
 }
 
+export interface PushOptions {
+  /**
+   * Idempotency key (a UUID) sent as `X-Line-Retry-Key`. LINE accepts a given
+   * key once: repeating the push with the same key answers 409 instead of
+   * delivering again, which makes a retry after a timeout safe.
+   */
+  retryKey?: string;
+}
+
 /**
  * Sends a push message to a LINE user.
  *
  * @param accessToken - LINE Channel Access Token
  * @param userId - Target user ID
  * @param message - Text, or one or more message objects
+ * @param options - Optional retry key
+ * @throws LineApiError with `status === 409` when the retry key was already
+ *   accepted, i.e. the message has been delivered by an earlier attempt
  */
 export async function pushMessage(
   accessToken: string,
   userId: string,
-  message: MessageInput
+  message: MessageInput,
+  options: PushOptions = {}
 ): Promise<void> {
   await callLineApi(
     accessToken,
     "/message/push",
     { to: userId, messages: toMessages(message) },
-    "push"
+    "push",
+    options.retryKey ? { "X-Line-Retry-Key": options.retryKey } : {}
   );
 }

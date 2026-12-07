@@ -84,6 +84,8 @@ export interface FlexText {
   wrap?: boolean;
   flex?: number;
   margin?: string;
+  /** Makes the text tappable. */
+  action?: LineAction;
 }
 
 export interface FlexSeparator {

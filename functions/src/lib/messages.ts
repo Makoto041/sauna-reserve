@@ -153,6 +153,8 @@ export function mainQuickReply(
       { type: "action", action: postbackAction("⏱ 5分", { action: "interval", min: 5 }, "5分") },
       { type: "action", action: postbackAction("⏱ 15分", { action: "interval", min: 15 }, "15分") },
       { type: "action", action: postbackAction("❓ 使い方", { action: "help" }, "使い方") },
+      // The stock watch has its own cards; this is only the way in.
+      { type: "action", action: { type: "message", label: "📦 入荷監視", text: "入荷" } },
     ],
   };
 }

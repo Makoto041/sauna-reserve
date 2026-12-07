@@ -43,6 +43,21 @@ import {
   MUTATING_COMMANDS,
   MIN_INTERVAL_MINUTES,
   MAX_INTERVAL_MINUTES,
+  STOCK_OWNER_COMMANDS,
+  addStockItem,
+  deleteStockItem,
+  executeStockCommand,
+  fetchProductListing,
+  fetchStockObservation,
+  getStockItem,
+  getStockState,
+  isStockCommand,
+  listStockItems,
+  setStockItemEnabled,
+  updateStockItem,
+  updateStockMeta,
+  updateStockState,
+  type StockCommandDeps,
   type Command,
 } from "../lib/index.js";
 
@@ -67,13 +82,33 @@ async function buildStatusMessage(): Promise<LineMessage> {
   });
 }
 
+/** The stock-watch commands, wired to Firestore and the stores. */
+const stockCommandDeps: StockCommandDeps = {
+  now: () => Date.now(),
+  listItems: listStockItems,
+  getItem: getStockItem,
+  addItem: addStockItem,
+  updateItem: updateStockItem,
+  setItemEnabled: setStockItemEnabled,
+  deleteItem: deleteStockItem,
+  getState: getStockState,
+  updateState: updateStockState,
+  updateMeta: updateStockMeta,
+  fetchListing: (adapter, url) => fetchProductListing(adapter, url),
+  fetchObservation: (item) => fetchStockObservation(item),
+  log: (message, data) => logger.info(message, data ?? {}),
+};
+
 /** Runs a command and returns the messages to reply with. */
 async function execute(
   command: Command,
   userId: string,
   today: string
 ): Promise<LineMessage[]> {
-  if (MUTATING_COMMANDS.has(command.kind)) {
+  if (
+    MUTATING_COMMANDS.has(command.kind) ||
+    STOCK_OWNER_COMMANDS.has(command.kind)
+  ) {
     const owner = await getLineTarget();
     if (owner?.userId && owner.userId !== userId) {
       logger.info("Refused a config change from a non-owner", {
@@ -91,6 +126,12 @@ async function execute(
         ),
       ];
     }
+  }
+
+  // The stock watch reads and writes its own documents only, so the sauna
+  // settings below are never affected by these.
+  if (isStockCommand(command)) {
+    return executeStockCommand(command, stockCommandDeps);
   }
 
   switch (command.kind) {

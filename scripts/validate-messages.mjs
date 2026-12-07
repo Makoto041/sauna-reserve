@@ -74,6 +74,123 @@ try {
   process.exit(1);
 }
 
+// The stock-watch messages live in their own module of the same build.
+const stock = await import(
+  pathToFileURL(resolve(here, "../functions/lib/lib/stockMessages.js")).href
+);
+
+const X2D_URL = "https://jp.store.bambulab.com/products/x2d";
+const PLA_URL = "https://jp.store.bambulab.com/products/pla-matte-filament";
+const stockCheckedAt = Date.parse("2026-12-10T03:12:00+09:00");
+
+/** Watch items, as stored in stockItems/{id}. */
+const comboItem = (overrides = {}) => ({
+  id: "1",
+  site: "bambulab-jp",
+  url: X2D_URL,
+  productName: "【感謝祭特価】Bambu Lab X2D",
+  label: "X2D AMS Combo",
+  target: {
+    type: "variant",
+    skuId: "764024199424598017",
+    name: "X2D AMS Combo",
+    skuCode: "X2D-GIFT2",
+  },
+  maxPriceYen: 144000,
+  enabled: true,
+  createdAt: 0,
+  updatedAt: 0,
+  ...overrides,
+});
+const bulkItem = (overrides = {}) => ({
+  id: "2",
+  site: "bambulab-jp",
+  url: PLA_URL,
+  productName: "PLA マット",
+  label: "PLA マット",
+  target: { type: "bulk", quantity: 6, minDiscountPercent: 35 },
+  enabled: true,
+  createdAt: 0,
+  updatedAt: 0,
+  ...overrides,
+});
+
+/** A reading of one configuration, as a site adapter produces it. */
+const variantObservation = (overrides = {}) => ({
+  kind: "known",
+  target: "variant",
+  availability: "orderable",
+  skuId: "764024199424598017",
+  skuCode: "X2D-GIFT2",
+  variantName: "X2D AMS Combo",
+  priceYen: 144000,
+  listPriceYen: 165000,
+  taxIncluded: true,
+  restockEtaMs: null,
+  shipEtdMs: null,
+  saleStartMs: null,
+  preorderLabel: null,
+  shippingNote: "日本国内倉庫から2～3営業日以内出荷",
+  link: { url: `${X2D_URL}?id=764024199424598017`, deepLink: true },
+  warnings: [],
+  evidence: {
+    isSoldOut: false,
+    addFlag: true,
+    preSale: "none",
+    jsonLdAvailability: "InStock",
+  },
+  ...overrides,
+});
+
+/** A reading of a quantity discount. */
+const bulkObservation = (overrides = {}) => ({
+  kind: "known",
+  target: "bulk",
+  dealOn: true,
+  quantity: 6,
+  minDiscountPercent: 35,
+  totalSkus: 42,
+  orderableSkus: 31,
+  qualifyingSkus: 31,
+  unitPrices: [
+    { unitYen: 1560, listYen: 2400 },
+    { unitYen: 1885, listYen: 2900 },
+  ],
+  mixable: true,
+  link: { url: PLA_URL },
+  warnings: [],
+  ...overrides,
+});
+
+const soldOutState = {
+  checkedAt: stockCheckedAt,
+  lastOutcome: "sold_out",
+  lastKnown: {
+    at: stockCheckedAt,
+    status: "sold_out",
+    priceYen: 144000,
+    restockEtaMs: 1796831999000,
+  },
+};
+
+const stockSites = [{ label: "Bambu Lab 日本公式ストア", example: X2D_URL }];
+
+/** A product page's offer, as a site adapter lists it. */
+const listing = (variantCount, bulkTiers) => ({
+  site: "bambulab-jp",
+  url: PLA_URL,
+  title: "PLA マット",
+  variants: Array.from({ length: variantCount }, (_, index) => ({
+    skuId: String(45285577523492 + index),
+    name: `マットチャコール (111${String(index).padStart(2, "0")}) / スプール付き / 1kg`,
+    skuCode: `A01-D${index}-1.75-1000-SPL`,
+    priceYen: 2900,
+    listPriceYen: null,
+    availability: ["orderable", "sold_out", "preorder", "not_on_sale"][index % 4],
+  })),
+  bulkTiers,
+});
+
 const slot = (time, marker, seats) => ({ time, marker, seats });
 
 const status = {
@@ -146,6 +263,169 @@ const CASES = {
     manyDates.map((date) => ({ date, slots: [slot("12:00", "●", "4人")] }))
   ),
   "text reply": messages.textReply("テスト", true),
+  "stock notification": stock.stockNotification(
+    comboItem(),
+    variantObservation(),
+    stockCheckedAt
+  ),
+  "stock notification (over budget)": stock.stockNotification(
+    comboItem(),
+    variantObservation({ priceYen: 150000 }),
+    stockCheckedAt
+  ),
+  "stock notification (no price limit)": stock.stockNotification(
+    comboItem({ maxPriceYen: undefined }),
+    variantObservation(),
+    stockCheckedAt
+  ),
+  "stock notification (pre-order)": stock.stockNotification(
+    comboItem(),
+    variantObservation({
+      availability: "preorder",
+      preorderLabel: "予約販売",
+      shipEtdMs: 1798473599000,
+    }),
+    stockCheckedAt
+  ),
+  "stock notification (plain link, warnings, price unclear)":
+    stock.stockNotification(
+      comboItem(),
+      variantObservation({
+        priceYen: null,
+        skuCode: null,
+        shippingNote: null,
+        link: { url: X2D_URL, deepLink: false },
+        warnings: [
+          "SKUが登録時の X2D-GIFT2 と異なります（記載なし）。構成を確認してください。",
+        ],
+      }),
+      stockCheckedAt
+    ),
+  "stock notification (price drop)": stock.stockNotification(
+    comboItem(),
+    variantObservation(),
+    stockCheckedAt,
+    { reason: "price_drop" }
+  ),
+  "stock notification (reminder, acknowledge button)": stock.stockNotification(
+    comboItem({ remind: true }),
+    variantObservation(),
+    stockCheckedAt,
+    { reason: "reminder", reminderNumber: 2 }
+  ),
+  "stock notification (quantity discount)": stock.stockNotification(
+    bulkItem(),
+    bulkObservation(),
+    stockCheckedAt
+  ),
+  "stock test card (sold out)": stock.stockNotification(
+    comboItem(),
+    variantObservation({ availability: "sold_out", restockEtaMs: 1796831999000 }),
+    stockCheckedAt,
+    { test: true }
+  ),
+  "stock test card (discount off)": stock.stockNotification(
+    bulkItem(),
+    bulkObservation({ dealOn: false, qualifyingSkus: 0, unitPrices: [] }),
+    stockCheckedAt,
+    { test: true }
+  ),
+  "stock item card (running)": stock.stockItemMessage(
+    comboItem({
+      intervalMinutes: 2,
+      remind: true,
+      deadlineMs: Date.parse("2026-12-11T00:00:00+09:00"),
+    }),
+    soldOutState,
+    stockCheckedAt
+  ),
+  "stock item card (never checked, stopped, no limit)": stock.stockItemMessage(
+    comboItem({ enabled: false, maxPriceYen: undefined }),
+    null,
+    stockCheckedAt
+  ),
+  "stock item card (no limit, price known)": stock.stockItemMessage(
+    comboItem({ maxPriceYen: undefined }),
+    soldOutState,
+    stockCheckedAt
+  ),
+  "stock item card (unknown)": stock.stockItemMessage(
+    comboItem(),
+    {
+      ...soldOutState,
+      nextCheckAt: stockCheckedAt + 8 * 60000,
+      lastOutcome: "unknown",
+      lastDetail: "blocked: access was refused (HTTP 403)",
+      failureStreak: 3,
+      pending: {},
+    },
+    stockCheckedAt
+  ),
+  "stock item card (after the deadline)": stock.stockItemMessage(
+    comboItem({
+      enabled: false,
+      endedReason: "deadline",
+      deadlineMs: Date.parse("2026-12-11T00:00:00+09:00"),
+    }),
+    soldOutState,
+    Date.parse("2026-12-11T00:05:00+09:00")
+  ),
+  "stock item card (quantity discount)": stock.stockItemMessage(
+    bulkItem(),
+    {
+      checkedAt: stockCheckedAt,
+      lastOutcome: "deal_on",
+      lastNotifiedAt: stockCheckedAt,
+      lastKnown: {
+        at: stockCheckedAt,
+        status: "deal_on",
+        priceYen: null,
+        restockEtaMs: null,
+        bulk: {
+          totalSkus: 42,
+          orderableSkus: 31,
+          qualifyingSkus: 31,
+          unitPrices: [{ unitYen: 1560, listYen: 2400 }],
+          mixable: true,
+        },
+      },
+    },
+    stockCheckedAt
+  ),
+  "stock list (empty)": stock.stockListMessage([], stockCheckedAt, stockSites),
+  "stock list (carousel, full)": stock.stockListMessage(
+    Array.from({ length: 5 }, (_, index) => ({
+      item:
+        index % 2 === 0
+          ? comboItem({ id: String(index + 1) })
+          : bulkItem({ id: String(index + 1) }),
+      state: index === 0 ? soldOutState : null,
+    })),
+    stockCheckedAt,
+    stockSites
+  ),
+  "stock listing (few configurations)": stock.stockListingMessage(listing(3, [])),
+  "stock listing (truncated, quantity discounts)": stock.stockListingMessage(
+    listing(42, [
+      { quantity: 2, percent: 25 },
+      { quantity: 4, percent: 30 },
+      { quantity: 6, percent: 35 },
+      { quantity: 10, percent: 45 },
+    ])
+  ),
+  "stock listing (no match)": stock.stockListingMessage(listing(3, []), "H2D"),
+  "stock how-to": stock.stockTextReply(stock.stockHowToText(stockSites)),
+  "stock restock date changed": stock.stockEtaChangeMessage(
+    comboItem(),
+    1796831999000,
+    1796745599000,
+    stockCheckedAt
+  ),
+  "stock degraded": stock.stockDegradedMessage(
+    comboItem(),
+    "blocked: access was refused (HTTP 403)",
+    stockCheckedAt
+  ),
 };
 
 let failures = 0;

@@ -24,7 +24,7 @@ export async function getX2dState(): Promise<X2dStateDoc | null> {
 }
 
 /** Reads, transforms and writes x2d/state in one transaction. */
-async function updateX2dState<T>(
+export async function updateX2dState<T>(
   update: (state: X2dStateDoc) => { state: X2dStateDoc; result: T }
 ): Promise<T> {
   const db = getFirestore();
@@ -52,13 +52,14 @@ async function updateX2dState<T>(
 export async function setX2dEnabled(enabled: boolean): Promise<void> {
   const db = getFirestore();
   // A plain set, not merge: `endedReason` from an earlier automatic stop must
-  // not survive a manual restart. intervalMinutes is carried over explicitly.
+  // not survive a manual restart. The user's settings are carried over.
   const previous = await getX2dConfig();
   const config: X2dConfigDoc = {
     enabled,
     ...(previous?.intervalMinutes !== undefined
       ? { intervalMinutes: previous.intervalMinutes }
       : {}),
+    ...(previous?.remind !== undefined ? { remind: previous.remind } : {}),
     updatedAt: Date.now(),
   };
   await db.doc(X2D_CONFIG_PATH).set(config);
@@ -76,6 +77,12 @@ export async function setX2dIntervalMinutes(minutes: number): Promise<void> {
   await getFirestore()
     .doc(X2D_CONFIG_PATH)
     .set({ intervalMinutes: minutes, updatedAt: Date.now() }, { merge: true });
+}
+
+export async function setX2dRemind(remind: boolean): Promise<void> {
+  await getFirestore()
+    .doc(X2D_CONFIG_PATH)
+    .set({ remind, updatedAt: Date.now() }, { merge: true });
 }
 
 /** The store handed to `runX2dCheck` in production. */

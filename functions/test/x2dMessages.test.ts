@@ -3,12 +3,15 @@ import type {
   FlexComponent,
   LineAction,
   LineFlexMessage,
+  X2dFilamentSummary,
   X2dStateDoc,
 } from "../src/types/index.js";
 import {
   describeObservation,
   externalBrowserUrl,
   x2dDegradedMessage,
+  x2dEtaChangeMessage,
+  x2dFilamentChangeMessage,
   x2dHeadline,
   x2dQuickReply,
   x2dRestockMessage,
@@ -37,6 +40,29 @@ const NO_DEEP_LINK = parseX2dPage(comboInStock(), null) as X2dKnown;
 const PRICE_UNCLEAR = parseX2dPage(
   patchJsonLd(comboInStock(), COMBO_ID, { price: 150_000 })
 ) as X2dKnown;
+
+/** PLA Matte as read on 2026-12-07. */
+const DEAL_ON: X2dFilamentSummary = {
+  at: Date.parse("2026-12-10T03:00:00+09:00"),
+  dealOn: true,
+  totalSkus: 42,
+  orderableSkus: 31,
+  qualifyingSkus: 31,
+  qualifyingColors: 25,
+  unitPrices: [
+    { unitYen: 1560, listYen: 2400 },
+    { unitYen: 1885, listYen: 2900 },
+  ],
+  mixable: true,
+};
+const DEAL_OFF: X2dFilamentSummary = {
+  ...DEAL_ON,
+  dealOn: false,
+  qualifyingSkus: 0,
+  qualifyingColors: 0,
+  unitPrices: [],
+};
+const PLA_MATTE_URL = "https://jp.store.bambulab.com/products/pla-matte-filament";
 
 function components(message: LineFlexMessage): FlexComponent[] {
   const found: FlexComponent[] = [];
@@ -72,8 +98,8 @@ function actions(message: LineFlexMessage): LineAction[] {
 }
 
 describe("x2dHeadline", () => {
-  it("matches the requested wording for an in-budget restock", () => {
-    expect(x2dHeadline(IN_STOCK)).toBe("X2D Combo 再入荷｜税込144,000円");
+  it("keeps the requested wording, marked urgent, for an in-budget restock", () => {
+    expect(x2dHeadline(IN_STOCK)).toBe("【緊急】X2D Combo 再入荷｜税込144,000円");
   });
 
   it("flags a price above the limit but still announces the restock", () => {
@@ -83,23 +109,37 @@ describe("x2dHeadline", () => {
   });
 
   it("says 予約受付 when orders are accepted as pre-orders", () => {
-    expect(x2dHeadline(PREORDER)).toBe("X2D Combo 予約受付｜税込144,000円");
+expect(x2dHeadline(PREORDER)).toBe("【緊急】X2D Combo 予約受付｜税込144,000円");
   });
 
   it("does not invent a price it could not confirm", () => {
-    expect(x2dHeadline(PRICE_UNCLEAR)).toBe("X2D Combo 再入荷｜価格要確認");
+expect(x2dHeadline(PRICE_UNCLEAR)).toBe("【要確認】X2D Combo 再入荷｜価格要確認");
   });
 
   it("does not say 税込 unless the page does", () => {
     const html = patchProduct(comboInStock(), { priceDescriptionList: [] });
     expect(x2dHeadline(parseX2dPage(html) as X2dKnown)).toBe(
-      "X2D Combo 再入荷｜表示価格144,000円"
+      "【緊急】X2D Combo 再入荷｜表示価格144,000円"
     );
   });
 
   it("names a later drop into budget for what it is", () => {
     expect(x2dHeadline(IN_STOCK, { reason: "price_drop" })).toBe(
-      "X2D Combo 希望価格内に値下げ｜税込144,000円"
+      "【緊急】X2D Combo 希望価格内に値下げ｜税込144,000円"
+    );
+  });
+
+  it("numbers a reminder so it is not taken for a second restock", () => {
+    expect(
+      x2dHeadline(IN_STOCK, { reason: "reminder", reminderNumber: 2 })
+    ).toBe("【緊急・再通知2/3】X2D Combo 再入荷｜税込144,000円");
+  });
+
+  it("keeps 緊急 for what is urgent: not for an over-budget price or a test", () => {
+    expect(x2dHeadline(OVER_BUDGET)).not.toContain("緊急");
+    expect(x2dHeadline(PRICE_UNCLEAR)).not.toContain("緊急");
+    expect(x2dHeadline(IN_STOCK, { test: true })).toBe(
+      "【テスト表示】X2D Combo 再入荷｜税込144,000円"
     );
   });
 });
@@ -108,9 +148,20 @@ describe("x2dRestockMessage", () => {
   const message = x2dRestockMessage(IN_STOCK, CHECKED_AT);
   const text = allText(message);
 
-  it("shows the headline in the notification banner and on the card", () => {
-    expect(message.altText).toBe("X2D Combo 再入荷｜税込144,000円");
-    expect(text).toContain("X2D Combo 再入荷｜税込144,000円");
+  it("leads the notification banner with the urgent headline and what to do", () => {
+    expect(message.altText).toBe(
+      "【緊急】X2D Combo 再入荷｜税込144,000円｜在庫がなくなる前に今すぐ購入手続きを"
+    );
+    expect(text).toContain("【緊急】X2D Combo 再入荷｜税込144,000円");
+  });
+
+  it("spells out the steps to the order", () => {
+    expect(text).toContain(
+      "手順: 下のボタンで開く → X2D AMS Combo ×1 を確認 → 「カートに追加」 → 注文手続き"
+    );
+    expect(allText(x2dRestockMessage(PREORDER, CHECKED_AT))).toContain(
+      "「予約販売」または「カートに追加」"
+    );
   });
 
   it("states the configuration, the JST check time and the shipping line", () => {
@@ -142,13 +193,74 @@ describe("x2dRestockMessage", () => {
 
   it("only ever links to the official Japan store over https", () => {
     for (const candidate of [IN_STOCK, OVER_BUDGET, PREORDER, NO_DEEP_LINK]) {
-      for (const action of actions(x2dRestockMessage(candidate, CHECKED_AT))) {
-        expect(action.type).toBe("uri");
+      const built = x2dRestockMessage(candidate, CHECKED_AT, {
+        filament: DEAL_ON,
+        remind: true,
+      });
+      for (const action of actions(built)) {
         if (action.type === "uri") {
-          expect(action.uri.startsWith("https://jp.store.bambulab.com/products/x2d")).toBe(true);
+          expect(
+            action.uri.startsWith("https://jp.store.bambulab.com/products/x2d") ||
+              action.uri.startsWith(PLA_MATTE_URL)
+          ).toBe(true);
+        } else {
+          // The only other action is the acknowledgement, a plain message.
+          expect(action).toEqual({
+            type: "message",
+            label: "✅ 確認した",
+            text: "X2D 了解",
+          });
         }
       }
     }
+  });
+
+  it("has only links on it unless reminders are on", () => {
+    for (const action of actions(message)) {
+      expect(action.type).toBe("uri");
+    }
+  });
+
+  it("offers 確認した only where a reminder can follow", () => {
+    const labels = (built: LineFlexMessage) =>
+      actions(built).map((action) => action.label);
+    expect(
+      labels(x2dRestockMessage(IN_STOCK, CHECKED_AT, { remind: true }))
+    ).toContain("✅ 確認した");
+    expect(
+      allText(x2dRestockMessage(IN_STOCK, CHECKED_AT, { remind: true }))
+    ).toContain("約3分おきに最大3回 再通知します");
+    expect(
+      labels(x2dRestockMessage(OVER_BUDGET, CHECKED_AT, { remind: true }))
+    ).not.toContain("✅ 確認した");
+    expect(
+      labels(x2dRestockMessage(IN_STOCK, CHECKED_AT, { remind: true, test: true }))
+    ).not.toContain("✅ 確認した");
+  });
+
+  it("notes the PLA Matte discount, with when it was read and a way there", () => {
+    const withDeal = x2dRestockMessage(IN_STOCK, CHECKED_AT, { filament: DEAL_ON });
+    expect(allText(withDeal)).toContain("6本以上で35%オフ 適用中（1本1,560円〜）");
+    expect(allText(withDeal)).toContain(
+      "12/10 03:00 時点・注文可 31/42種・25色・色の組み合わせ可"
+    );
+    expect(
+      actions(withDeal).find((action) => action.label === "PLA Matte を開く")
+    ).toEqual({
+      type: "uri",
+      label: "PLA Matte を開く",
+      uri: `${PLA_MATTE_URL}?openExternalBrowser=1`,
+    });
+  });
+
+  it("says so when the discount is not on, and offers no filament button", () => {
+    const without = x2dRestockMessage(IN_STOCK, CHECKED_AT, { filament: DEAL_OFF });
+    expect(allText(without)).toContain("6本以上で35%オフは対象外");
+    expect(actions(without).map((action) => action.label)).not.toContain(
+      "PLA Matte を開く"
+    );
+    // And nothing at all about filament when it has never been read.
+    expect(text).not.toContain("PLA Matte");
   });
 
   it("adds the selection step when the variant link could not be confirmed", () => {
@@ -191,8 +303,18 @@ describe("x2dRestockMessage", () => {
   });
 
   it("stays within the Messaging API's limits", () => {
-    for (const candidate of [IN_STOCK, OVER_BUDGET, PREORDER, NO_DEEP_LINK, PRICE_UNCLEAR]) {
-      const built = x2dRestockMessage(candidate, CHECKED_AT, { test: true });
+    const variants = [IN_STOCK, OVER_BUDGET, PREORDER, NO_DEEP_LINK, PRICE_UNCLEAR].flatMap(
+      (candidate) => [
+        x2dRestockMessage(candidate, CHECKED_AT, { test: true }),
+        x2dRestockMessage(candidate, CHECKED_AT, {
+          reason: "reminder",
+          reminderNumber: 3,
+          remind: true,
+          filament: DEAL_ON,
+        }),
+      ]
+    );
+    for (const built of variants) {
       expect(built.altText.length).toBeLessThanOrEqual(400);
       for (const action of actions(built)) {
         expect((action.label ?? "").length).toBeLessThanOrEqual(20);
@@ -223,42 +345,108 @@ describe("externalBrowserUrl", () => {
   });
 });
 
-describe("x2dStatusMessage", () => {
+describe("x2dStatusMessage (the control card)", () => {
   const NOW = Date.parse("2026-12-09T12:00:00+09:00");
+  const SOLD_OUT_STATE: X2dStateDoc = {
+    checkedAt: NOW - 60_000,
+    lastOutcome: "sold_out",
+    lastKnown: {
+      at: NOW - 60_000,
+      availability: "sold_out",
+      priceYen: 144_000,
+      skuId: COMBO_ID,
+      skuCode: "X2D-GIFT2",
+      restockEtaMs: 1796831999000,
+      shipEtdMs: null,
+    },
+  };
+  const commands = (message: LineFlexMessage) =>
+    actions(message).flatMap((action) =>
+      action.type === "message" ? [action.text] : []
+    );
 
   it("explains the watch before the first check", () => {
-    const { text } = x2dStatusMessage(null, null, NOW);
-    expect(text).toContain("監視: OFF");
-    expect(text).toContain("希望価格: 税込144,000円以下");
-    expect(text).toContain("期限: 12/10 23:59 JST まで");
+    const card = x2dStatusMessage(null, null, NOW);
+    const text = allText(card);
+    expect(text).toContain("X2D Combo 監視｜OFF");
+    expect(text).toContain("税込144,000円以下");
+    expect(text).toContain("12/10 23:59 JST まで");
+    expect(text).toContain("1分（深夜も監視）");
+    expect(text).toContain("OFF（入荷1回につき1通）");
     expect(text).toContain("まだ一度も確認していません。");
+    expect(card.altText).toBe("X2D Combo 監視｜OFF");
   });
 
   it("shows the last reading while sold out", () => {
-    const state: X2dStateDoc = {
-      checkedAt: NOW - 60_000,
-      lastOutcome: "sold_out",
-      lastKnown: {
-        at: NOW - 60_000,
-        availability: "sold_out",
-        priceYen: 144_000,
-        skuId: COMBO_ID,
-        skuCode: "X2D-GIFT2",
-        restockEtaMs: 1796831999000,
-        shipEtdMs: null,
-      },
-    };
-    const { text } = x2dStatusMessage(
-      { enabled: true, intervalMinutes: 1, updatedAt: 0 },
-      state,
+    const card = x2dStatusMessage(
+      { enabled: true, intervalMinutes: 2, updatedAt: 0 },
+      SOLD_OUT_STATE,
       NOW
     );
-    expect(text).toContain("監視: ON");
-    expect(text).toContain("間隔: 1分（深夜も監視）");
-    expect(text).toContain("最終確認: 12/9 11:59 JST");
-    expect(text).toContain("結果: 売り切れ");
-    expect(text).toContain("再入荷予定（公式表示）: 12/10(木)頃");
-    expect(text).toContain("最終通知: なし");
+    const text = allText(card);
+    expect(text).toContain("X2D Combo 監視｜ON");
+    expect(text).toContain("2分（深夜も監視）");
+    expect(text).toContain("12/9 11:59 JST");
+    expect(text).toContain("売り切れ");
+    expect(text).toContain("12/10(木)頃（公式表示）");
+    expect(text).toContain("なし");
+    expect(card.altText).toBe("X2D Combo 監視｜ON｜売り切れ");
+  });
+
+  it("lets every setting be changed with a tap", () => {
+    const running = x2dStatusMessage(
+      { enabled: true, intervalMinutes: 2, updatedAt: 0 },
+      SOLD_OUT_STATE,
+      NOW
+    );
+    expect(commands(running)).toEqual([
+      "X2D 停止",
+      "X2D テスト",
+      "X2D 1分",
+      "X2D 2分",
+      "X2D 5分",
+      "X2D 再通知 ON",
+    ]);
+    const stopped = x2dStatusMessage(
+      { enabled: false, remind: true, updatedAt: 0 },
+      SOLD_OUT_STATE,
+      NOW
+    );
+    expect(commands(stopped)).toContain("X2D 開始");
+    expect(commands(stopped)).toContain("X2D 再通知 OFF");
+    expect(allText(stopped)).toContain("ON（3分おき・最大3回）");
+  });
+
+  it("highlights the interval in use", () => {
+    const card = x2dStatusMessage(
+      { enabled: true, intervalMinutes: 5, updatedAt: 0 },
+      null,
+      NOW
+    );
+    const primary = components(card).flatMap((component) =>
+      component.type === "button" &&
+      component.style === "primary" &&
+      component.action.type === "message"
+        ? [component.action.text]
+        : []
+    );
+    expect(primary).toEqual(["X2D 5分"]);
+  });
+
+  it("links to the official page, and to PLA Matte while the discount is on", () => {
+    const card = x2dStatusMessage(
+      { enabled: true, updatedAt: 0 },
+      { ...SOLD_OUT_STATE, filament: { checkedAt: DEAL_ON.at, summary: DEAL_ON } },
+      NOW
+    );
+    const links = actions(card).flatMap((action) =>
+      action.type === "uri" ? [action.uri] : []
+    );
+    expect(links).toEqual([
+      "https://jp.store.bambulab.com/products/x2d?openExternalBrowser=1",
+      `${PLA_MATTE_URL}?openExternalBrowser=1`,
+    ]);
+    expect(allText(card)).toContain("6本以上で35%オフ 適用中（1本1,560円〜）");
   });
 
   it("says so plainly when the last check was unknown", () => {
@@ -269,23 +457,41 @@ describe("x2dStatusMessage", () => {
       lastDetail: "blocked: access was refused (HTTP 403)",
       failureStreak: 3,
       failureSince: NOW - 12 * 60_000,
+      lastKnown: SOLD_OUT_STATE.lastKnown,
     };
-    const { text } = x2dStatusMessage({ enabled: true, updatedAt: 0 }, state, NOW);
-    expect(text).toContain("結果: 不明（取得または照合に失敗）");
-    expect(text).toContain("理由: blocked: access was refused (HTTP 403)");
-    expect(text).toContain("連続失敗: 3回");
-    expect(text).toContain("次回確認: 12/9 12:08 JST 以降");
+    const card = x2dStatusMessage({ enabled: true, updatedAt: 0 }, state, NOW);
+    const text = allText(card);
+    expect(text).toContain("不明（取得または照合に失敗）");
+    expect(text).toContain("blocked: access was refused (HTTP 403)");
+    expect(text).toContain("3回");
+    expect(text).toContain("12/9 12:08 JST 以降");
+    expect(text).toContain("売り切れ（12/9 11:59）");
+    expect(card.altText).toContain("不明");
   });
 
-  it("reports the end of the monitoring period", () => {
+  it("reports the end of the monitoring period and offers no controls", () => {
     const after = Date.parse("2026-12-11T00:05:00+09:00");
-    const { text } = x2dStatusMessage(
+    const card = x2dStatusMessage(
       { enabled: false, endedReason: "deadline", updatedAt: 0 },
       null,
       after
     );
-    expect(text).toContain("監視: 終了");
-    expect(text).toContain("ストアへの確認は行いません");
+    expect(allText(card)).toContain("X2D Combo 監視｜終了");
+    expect(allText(card)).toContain("ストアへの確認は行いません");
+    expect(commands(card)).toEqual([]);
+  });
+
+  it("stays within the Messaging API's limits", () => {
+    const card = x2dStatusMessage(
+      { enabled: true, remind: true, updatedAt: 0 },
+      { ...SOLD_OUT_STATE, filament: { summary: DEAL_ON } },
+      NOW
+    );
+    expect(card.altText.length).toBeLessThanOrEqual(400);
+    for (const action of actions(card)) {
+      expect((action.label ?? "").length).toBeLessThanOrEqual(20);
+    }
+    expect(card.quickReply?.items.length).toBeLessThanOrEqual(13);
   });
 });
 
@@ -313,11 +519,41 @@ describe("other replies", () => {
     expect(text).toContain("https://jp.store.bambulab.com/products/x2d");
   });
 
+  it("announces a moved restock date without making it sound like a restock", () => {
+    const { text } = x2dEtaChangeMessage(
+      1796831999000,
+      1796831999000 - 24 * 60 * 60_000,
+      CHECKED_AT
+    );
+    expect(text).toContain("12/10(木)頃 → 12/9(水)頃");
+    expect(text).toContain("まだ注文はできません");
+    expect(text.startsWith("【緊急】")).toBe(false);
+    expect(x2dEtaChangeMessage(1796831999000, null, CHECKED_AT).text).toContain(
+      "12/10(木)頃 → 表示なし"
+    );
+  });
+
+  it("reports the PLA Matte discount switching on, with the prices", () => {
+    const { text } = x2dFilamentChangeMessage(DEAL_ON);
+    expect(text).toContain("【PLA Matte】6本以上で35%オフが適用されています。");
+    expect(text).toContain("1,560円（定価2,400円）／1,885円（定価2,900円）");
+    expect(text).toContain(PLA_MATTE_URL);
+  });
+
+  it("reports the PLA Matte discount switching off", () => {
+    expect(x2dFilamentChangeMessage(DEAL_OFF).text).toContain(
+      "【PLA Matte】6本以上で35%オフは対象外になりました。"
+    );
+    const partial = x2dFilamentChangeMessage({ ...DEAL_OFF, qualifyingSkus: 12 });
+    expect(partial.text).toContain("一部のみ（注文可31種のうち12種）");
+  });
+
   it("offers the opposite toggle in the quick replies", () => {
     const labels = (enabled: boolean) =>
       x2dQuickReply(enabled).items.map((item) => item.action.label);
-    expect(labels(true)[0]).toBe("⏸ X2D停止");
-    expect(labels(false)[0]).toBe("▶️ X2D開始");
+    expect(labels(true)).toContain("⏸ X2D停止");
+    expect(labels(false)).toContain("▶️ X2D開始");
+    expect(labels(true)[0]).toBe("🖨 X2D操作");
     for (const label of [...labels(true), ...labels(false)]) {
       expect((label ?? "").length).toBeLessThanOrEqual(20);
     }

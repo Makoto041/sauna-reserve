@@ -5,7 +5,10 @@
  *
  * - Notify once when the Combo is orderable and that has not been announced
  *   yet — including on the very first check.
- * - Stay quiet while the same availability lasts.
+ * - Stay quiet while the same availability lasts. The one exception is opt-in:
+ *   with reminders switched on, the message is repeated a few times until the
+ *   user taps 「確認した」, so a notification that arrives at 3 a.m. is not
+ *   simply slept through.
  * - Only a definite "not orderable" reading ends an availability. "Unknown"
  *   (timeout, block, unrecognised page) changes nothing, so an outage in the
  *   middle of a restock cannot cause a second notification.
@@ -16,6 +19,11 @@
  * - Two overlapping runs cannot both send: the decision to notify takes a
  *   short lease inside a transaction.
  *
+ * Load on the store is bounded by construction: at most one product-page
+ * request per minute (the scheduler's tick), one extra request every 30
+ * minutes for the filament page, no retries inside a tick, longer pauses
+ * after every failure, and nothing at all after the deadline.
+ *
  * The state transitions are pure functions; `runX2dCheck` wires them to
  * injected I/O so the whole flow is testable without Firestore or LINE.
  */
@@ -23,11 +31,14 @@
 import type {
   LineMessage,
   X2dConfigDoc,
+  X2dFilamentSummary,
   X2dStateDoc,
 } from "../types/index.js";
+import type { FilamentObservation } from "./x2dFilament.js";
 import { X2D_TARGET, type X2dKnown, type X2dObservation } from "./x2dPage.js";
 
-export const X2D_DEFAULT_INTERVAL_MINUTES = 2;
+/** One check a minute: the scheduler's own granularity, and the ceiling. */
+export const X2D_DEFAULT_INTERVAL_MINUTES = 1;
 export const X2D_MIN_INTERVAL_MINUTES = 1;
 export const X2D_MAX_INTERVAL_MINUTES = 60;
 
@@ -41,6 +52,22 @@ const NOTIFY_LEASE_MS = 90_000;
 const RETRY_KEY_TTL_MS = 23 * 60 * 60_000;
 /** Tell the user once when nothing could be read for this long. */
 export const DEGRADED_AFTER_MS = 15 * 60_000;
+
+/** Reminders (opt-in): how many, and how far apart. */
+export const MAX_REMINDERS = 3;
+export const REMINDER_INTERVAL_MS = 3 * 60_000;
+
+/** The filament page is context, not the target: look at it twice an hour. */
+export const FILAMENT_CHECK_INTERVAL_MS = 30 * 60_000;
+
+/**
+ * At most one "restock date changed" message in this long, in case the store
+ * serves alternating values (e.g. from differently aged caches).
+ */
+export const ETA_ALERT_MIN_GAP_MS = 30 * 60_000;
+
+/** Minimum gap between on-demand checks requested from LINE. */
+export const MANUAL_CHECK_COOLDOWN_MS = 30_000;
 
 export function clampX2dInterval(minutes: number | undefined): number {
   if (minutes === undefined || !Number.isFinite(minutes)) {
@@ -89,6 +116,8 @@ export function backoffMs(
  * State transitions (pure)
  * ------------------------------------------------------------------ */
 
+type Transition<T> = { state: X2dStateDoc; result: T };
+
 /**
  * Claims this tick. Writing `nextCheckAt` before any slow work means a second
  * run started for the same tick sees the claim and leaves.
@@ -97,18 +126,38 @@ export function claimTick(
   state: X2dStateDoc,
   now: number,
   intervalMs: number
-): { state: X2dStateDoc; result: boolean } {
+): Transition<boolean> {
   if (now + TICK_SLACK_MS < (state.nextCheckAt ?? 0)) {
     return { state, result: false };
   }
   return { state: { ...state, nextCheckAt: now + intervalMs }, result: true };
 }
 
+export type NotifyReason = "restock" | "price_drop" | "reminder";
+
 export interface NotifyDecision {
   retryKey: string;
-  reason: "restock" | "price_drop";
+  reason: NotifyReason;
   /** The check time to print: that of the first attempt when retrying. */
   checkedAt: number;
+  /** For a reminder: which one this is (1-based). */
+  reminderNumber?: number;
+}
+
+export interface ObservationOutcome {
+  notify: NotifyDecision | null;
+  /** True when the user should be told that checks keep failing. */
+  alertDegraded: boolean;
+  /** Set when the announced restock date moved while still sold out. */
+  etaChange: { from: number | null; to: number | null } | null;
+  /** The latest filament reading, to show alongside a notification. */
+  filament: X2dFilamentSummary | null;
+}
+
+export interface ObservationOptions {
+  intervalMs: number;
+  /** Whether reminders are switched on. */
+  remind: boolean;
 }
 
 /**
@@ -129,12 +178,6 @@ export function notificationFingerprint(observation: X2dKnown): string {
   ]);
 }
 
-export interface ObservationOutcome {
-  notify: NotifyDecision | null;
-  /** True when the user should be told that checks keep failing. */
-  alertDegraded: boolean;
-}
-
 /**
  * Folds one observation into the state and decides whether to notify.
  *
@@ -144,9 +187,18 @@ export function applyObservation(
   state: X2dStateDoc,
   observation: X2dObservation,
   now: number,
-  intervalMs: number,
+  options: ObservationOptions,
   newRetryKey: () => string
-): { state: X2dStateDoc; result: ObservationOutcome } {
+): Transition<ObservationOutcome> {
+  const { intervalMs } = options;
+  const filament = state.filament?.summary ?? null;
+  const quiet: ObservationOutcome = {
+    notify: null,
+    alertDegraded: false,
+    etaChange: null,
+    filament,
+  };
+
   if (observation.kind === "unknown") {
     const failureStreak = (state.failureStreak ?? 0) + 1;
     const failureSince = state.failureSince ?? now;
@@ -160,10 +212,10 @@ export function applyObservation(
         lastDetail: `${observation.reason}: ${observation.detail}`.slice(0, 300),
         failureStreak,
         failureSince,
-        // announced / pending are deliberately untouched.
+        // announced / pending / reminder are deliberately untouched.
       },
       result: {
-        notify: null,
+        ...quiet,
         alertDegraded:
           !state.degradedAlerted && now - failureSince >= DEGRADED_AFTER_MS,
       },
@@ -196,28 +248,56 @@ export function applyObservation(
     next.announced = false;
     next.announcedWithinBudget = false;
     delete next.pending;
-    return { state: next, result: { notify: null, alertDegraded: false } };
+    delete next.reminder;
+
+    // A moved restock date is the earliest hint that stock is on its way.
+    const previous = state.lastKnown;
+    const etaChange =
+      observation.availability === "sold_out" &&
+      previous?.availability === "sold_out" &&
+      previous.restockEtaMs !== observation.restockEtaMs &&
+      now - (state.lastEtaAlertAt ?? 0) >= ETA_ALERT_MIN_GAP_MS
+        ? { from: previous.restockEtaMs, to: observation.restockEtaMs }
+        : null;
+    if (etaChange) {
+      next.lastEtaAlertAt = now;
+    }
+    return { state: next, result: { ...quiet, etaChange } };
   }
 
   const withinBudget = isWithinBudget(observation);
-  const reason: NotifyDecision["reason"] | null = !state.announced
+  const reminder = state.reminder;
+  const reminderDue =
+    options.remind &&
+    withinBudget &&
+    reminder !== undefined &&
+    reminder.acknowledgedAt === undefined &&
+    reminder.sent < MAX_REMINDERS &&
+    now >= reminder.nextAt;
+  const reason: NotifyReason | null = !state.announced
     ? "restock"
     : withinBudget && !state.announcedWithinBudget
       ? "price_drop"
-      : null;
+      : reminderDue
+        ? "reminder"
+        : null;
   if (reason === null) {
     delete next.pending;
-    return { state: next, result: { notify: null, alertDegraded: false } };
+    return { state: next, result: quiet };
   }
 
   const pending = state.pending;
   if (pending && pending.leaseUntil > now) {
     // Another run is in the middle of sending this.
-    return { state: next, result: { notify: null, alertDegraded: false } };
+    return { state: next, result: quiet };
   }
   // A retry key stands for one exact message. Reuse it only to resend that
   // message; if what there is to say has changed, it is a new message.
-  const fingerprint = notificationFingerprint(observation);
+  const reminderNumber =
+    reason === "reminder" ? (reminder?.sent ?? 0) + 1 : undefined;
+  const fingerprint =
+    notificationFingerprint(observation) +
+    (reminderNumber ? `#reminder${reminderNumber}` : "");
   const reusable =
     pending !== undefined &&
     pending.reason === reason &&
@@ -237,12 +317,13 @@ export function applyObservation(
   return {
     state: next,
     result: {
+      ...quiet,
       notify: {
         retryKey: next.pending.retryKey,
         reason,
         checkedAt: next.pending.checkedAt,
+        ...(reminderNumber ? { reminderNumber } : {}),
       },
-      alertDegraded: false,
     },
   };
 }
@@ -261,7 +342,7 @@ export function completeNotification(
   result: PushResult,
   withinBudgetNow: boolean,
   now: number
-): { state: X2dStateDoc; result: void } {
+): Transition<void> {
   const pending = state.pending;
   if (!pending || pending.retryKey !== retryKey) {
     return { state, result: undefined }; // Superseded meanwhile.
@@ -273,17 +354,107 @@ export function completeNotification(
       result: undefined,
     };
   }
-  const next: X2dStateDoc = {
-    ...state,
-    announced: true,
-    // A duplicate means the user holds the message from the first attempt,
-    // so what they were told about the price is what was true back then.
-    announcedWithinBudget:
-      result === "delivered" ? withinBudgetNow : pending.withinBudget,
-    lastNotifiedAt: now,
-  };
+
+  const next: X2dStateDoc = { ...state, lastNotifiedAt: now };
   delete next.pending;
+  if (pending.reason === "reminder") {
+    next.reminder = {
+      ...(state.reminder ?? { sent: 0, nextAt: 0 }),
+      sent: (state.reminder?.sent ?? 0) + 1,
+      nextAt: now + REMINDER_INTERVAL_MS,
+    };
+    return { state: next, result: undefined };
+  }
+  next.announced = true;
+  // A duplicate means the user holds the message from the first attempt,
+  // so what they were told about the price is what was true back then.
+  next.announcedWithinBudget =
+    result === "delivered" ? withinBudgetNow : pending.withinBudget;
+  // Fresh news restarts the follow-ups.
+  next.reminder = { sent: 0, nextAt: now + REMINDER_INTERVAL_MS };
   return { state: next, result: undefined };
+}
+
+/**
+ * The user tapped 「確認した」: stop reminding about this availability.
+ *
+ * @returns Whether there was anything to acknowledge
+ */
+export function acknowledgeReminder(
+  state: X2dStateDoc,
+  now: number
+): Transition<boolean> {
+  if (!state.reminder || state.reminder.acknowledgedAt !== undefined) {
+    return { state, result: false };
+  }
+  return {
+    state: { ...state, reminder: { ...state.reminder, acknowledgedAt: now } },
+    result: true,
+  };
+}
+
+/** Rate-limits on-demand checks, so repeated taps cannot hammer the store. */
+export function claimManualCheck(
+  state: X2dStateDoc,
+  now: number
+): Transition<boolean> {
+  if (now - (state.lastManualCheckAt ?? 0) < MANUAL_CHECK_COOLDOWN_MS) {
+    return { state, result: false };
+  }
+  return { state: { ...state, lastManualCheckAt: now }, result: true };
+}
+
+/** Claims the (rare) filament check when it is due. */
+export function claimFilamentCheck(
+  state: X2dStateDoc,
+  now: number
+): Transition<boolean> {
+  if (now < (state.filament?.nextCheckAt ?? 0)) {
+    return { state, result: false };
+  }
+  return {
+    state: {
+      ...state,
+      filament: {
+        ...state.filament,
+        nextCheckAt: now + FILAMENT_CHECK_INTERVAL_MS,
+      },
+    },
+    result: true,
+  };
+}
+
+/**
+ * Records a filament reading.
+ *
+ * @returns The new summary when the deal switched on or off since the last
+ *   definite reading; null on the first reading, on no change and on unknown
+ */
+export function applyFilamentObservation(
+  state: X2dStateDoc,
+  observation: FilamentObservation,
+  now: number
+): Transition<X2dFilamentSummary | null> {
+  const filament = { ...state.filament, checkedAt: now };
+  if (observation.kind === "unknown") {
+    filament.lastDetail = `${observation.reason}: ${observation.detail}`.slice(
+      0,
+      300
+    );
+    return { state: { ...state, filament }, result: null };
+  }
+  delete filament.lastDetail;
+  const { kind: _kind, ...reading } = observation;
+  const summary: X2dFilamentSummary = { at: now, ...reading };
+  const previous = state.filament?.summary;
+  filament.summary = summary;
+  return {
+    state: { ...state, filament },
+    result:
+      previous !== undefined && previous.dealOn !== summary.dealOn
+        ? summary
+        : null,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -303,10 +474,21 @@ export interface X2dStore {
   ): Promise<T>;
 }
 
+/** What a restock message is built from, besides the observation itself. */
+export interface RestockContext {
+  checkedAt: number;
+  reason: NotifyReason;
+  reminderNumber?: number;
+  /** Whether to offer the 「確認した」 button. */
+  remind: boolean;
+  filament: X2dFilamentSummary | null;
+}
+
 export interface X2dDeps {
   now: () => number;
   store: X2dStore;
   observe: () => Promise<X2dObservation>;
+  observeFilament: () => Promise<FilamentObservation>;
   /** The LINE user to notify, or null when nobody is registered. */
   getRecipient: () => Promise<string | null>;
   /**
@@ -320,10 +502,15 @@ export interface X2dDeps {
   ) => Promise<"delivered" | "duplicate">;
   buildRestockMessage: (
     observation: X2dKnown,
-    checkedAt: number,
-    reason: NotifyDecision["reason"]
+    context: RestockContext
   ) => LineMessage;
   buildDegradedMessage: (detail: string, since: number) => LineMessage;
+  buildEtaChangeMessage: (
+    from: number | null,
+    to: number | null,
+    checkedAt: number
+  ) => LineMessage;
+  buildFilamentChangeMessage: (summary: X2dFilamentSummary) => LineMessage;
   newRetryKey: () => string;
   log: (
     level: "info" | "warn" | "error",
@@ -372,9 +559,12 @@ export async function runX2dCheck(deps: X2dDeps): Promise<X2dRunResult> {
   }
 
   // 3. Interval / backoff, and the claim that keeps overlapping runs apart.
-  const intervalMs = clampX2dInterval(config.intervalMinutes) * 60_000;
+  const options: ObservationOptions = {
+    intervalMs: clampX2dInterval(config.intervalMinutes) * 60_000,
+    remind: config.remind === true,
+  };
   const claimed = await store.updateState((state) =>
-    claimTick(state, now, intervalMs)
+    claimTick(state, now, options.intervalMs)
   );
   if (!claimed) {
     return { outcome: "throttled" };
@@ -387,11 +577,23 @@ export async function runX2dCheck(deps: X2dDeps): Promise<X2dRunResult> {
     return { outcome: "no_recipient" };
   }
 
+  /** Informational pushes: sent once, not retried, never block the rest. */
+  const pushInfo = async (label: string, message: LineMessage): Promise<boolean> => {
+    try {
+      await deps.push(userId, message);
+      log("info", `X2D ${label} sent`);
+      return true;
+    } catch (err) {
+      log("error", `X2D ${label} failed`, { error: errorText(err) });
+      return false;
+    }
+  };
+
   // 5. Look at the store.
   const observation = await deps.observe();
   const checkedAt = deps.now();
   const decision = await store.updateState((state) =>
-    applyObservation(state, observation, checkedAt, intervalMs, deps.newRetryKey)
+    applyObservation(state, observation, checkedAt, options, deps.newRetryKey)
   );
 
   if (observation.kind === "unknown") {
@@ -412,14 +614,21 @@ export async function runX2dCheck(deps: X2dDeps): Promise<X2dRunResult> {
     });
   }
 
-  // 6. Announce. Success is recorded only after LINE has answered.
+  // 6. Announce. This comes before anything else that talks to the network:
+  //    nothing may delay the one message that matters.
   let pushResult: PushResult | undefined;
   if (decision.notify && observation.kind === "known") {
-    const { retryKey, reason } = decision.notify;
+    const { retryKey, reason, reminderNumber } = decision.notify;
     try {
       pushResult = await deps.push(
         userId,
-        deps.buildRestockMessage(observation, decision.notify.checkedAt, reason),
+        deps.buildRestockMessage(observation, {
+          checkedAt: decision.notify.checkedAt,
+          reason,
+          reminderNumber,
+          remind: options.remind,
+          filament: decision.filament,
+        }),
         retryKey
       );
       log("info", "X2D notification sent", { reason, result: pushResult });
@@ -447,20 +656,56 @@ export async function runX2dCheck(deps: X2dDeps): Promise<X2dRunResult> {
       state,
       result: state.failureSince ?? checkedAt,
     }));
-    try {
-      await deps.push(
-        userId,
-        deps.buildDegradedMessage(
-          `${observation.reason}: ${observation.detail}`,
-          since
-        )
-      );
+    const sent = await pushInfo(
+      "degraded alert",
+      deps.buildDegradedMessage(
+        `${observation.reason}: ${observation.detail}`,
+        since
+      )
+    );
+    if (sent) {
       await store.updateState((state) => ({
         state: { ...state, degradedAlerted: true },
         result: undefined,
       }));
-    } catch (err) {
-      log("error", "X2D degraded alert failed", { error: errorText(err) });
+    }
+  }
+
+  // 8. Heads-up when the announced restock date moves.
+  if (decision.etaChange) {
+    await pushInfo(
+      "restock date change",
+      deps.buildEtaChangeMessage(
+        decision.etaChange.from,
+        decision.etaChange.to,
+        checkedAt
+      )
+    );
+  }
+
+  // 9. The filament page, rarely — and not at all while the store is refusing
+  //    or failing requests, so trouble is never answered with more traffic.
+  if (observation.kind === "known") {
+    const due = await store.updateState((state) =>
+      claimFilamentCheck(state, deps.now())
+    );
+    if (due) {
+      const filament = await deps.observeFilament();
+      if (filament.kind === "unknown") {
+        log("warn", "Filament check could not be read", {
+          reason: filament.reason,
+          detail: filament.detail,
+        });
+      }
+      const changed = await store.updateState((state) =>
+        applyFilamentObservation(state, filament, deps.now())
+      );
+      if (changed) {
+        await pushInfo(
+          "filament deal change",
+          deps.buildFilamentChangeMessage(changed)
+        );
+      }
     }
   }
 

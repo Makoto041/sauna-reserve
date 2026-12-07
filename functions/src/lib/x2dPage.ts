@@ -132,7 +132,7 @@ export interface X2dUnknown {
 
 export type X2dObservation = X2dKnown | X2dUnknown;
 
-function unknown(
+export function unknown(
   reason: X2dUnknownReason,
   detail: string,
   extra: Partial<X2dUnknown> = {}
@@ -575,18 +575,22 @@ export function parseRetryAfter(
 }
 
 /**
- * Fetches the product page and interprets it. Never throws: every failure is
- * an `unknown` observation with the reason attached.
+ * Fetches one store page. Never throws: every failure comes back as an
+ * `unknown` observation with the reason attached.
+ *
+ * One request, no retry, no redirect following, a hard timeout. Pacing is the
+ * caller's job (see x2dWatch.ts): this function must stay cheap for the store.
  *
  * @param fetchImpl - Injectable for tests
  */
-export async function fetchX2dObservation(
+export async function fetchStoreHtml(
+  url: string,
   fetchImpl: typeof fetch = fetch,
   now: number = Date.now()
-): Promise<X2dObservation> {
+): Promise<{ html: string } | X2dUnknown> {
   let response: Response;
   try {
-    response = await fetchImpl(X2D_FETCH_URL, {
+    response = await fetchImpl(url, {
       headers: {
         "User-Agent": USER_AGENT,
         Accept: "text/html",
@@ -644,9 +648,24 @@ export async function fetchX2dObservation(
   if (html.length > MAX_BODY_CHARS) {
     return unknown("no_data", "the response is far larger than the page");
   }
+  return { html };
+}
 
+/**
+ * Fetches the X2D product page and interprets it. Never throws.
+ *
+ * @param fetchImpl - Injectable for tests
+ */
+export async function fetchX2dObservation(
+  fetchImpl: typeof fetch = fetch,
+  now: number = Date.now()
+): Promise<X2dObservation> {
+  const page = await fetchStoreHtml(X2D_FETCH_URL, fetchImpl, now);
+  if ("kind" in page) {
+    return page;
+  }
   try {
-    return parseX2dPage(html);
+    return parseX2dPage(page.html);
   } catch (err) {
     return unknown(
       "schema_changed",

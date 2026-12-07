@@ -243,7 +243,7 @@ describe("X2D commands", () => {
   });
 
   it("runs a live test", () => {
-    for (const text of ["X2D テスト", "X2Dテスト", "x2d test", "X2D 確認"]) {
+    for (const text of ["X2D テスト", "X2Dテスト", "x2d test", "X2D 確認", "X2D 今すぐ確認"]) {
       expect(kind(text)).toBe("x2dTest");
     }
   });
@@ -253,6 +253,26 @@ describe("X2D commands", () => {
     expect(resolveCommand("X2D 間隔 5", TODAY)).toEqual({ kind: "x2dInterval", minutes: 5 });
     expect(kind("X2D 0分")).toBe("x2dHelp");
     expect(kind("X2D 90分")).toBe("x2dHelp");
+  });
+
+  it("switches reminders on and off", () => {
+    for (const text of ["X2D 再通知 ON", "x2d 再通知on", "X2D リマインド オン", "Ｘ２Ｄ 再通知 ＯＮ"]) {
+      expect(resolveCommand(text, TODAY)).toEqual({ kind: "x2dRemind", on: true });
+    }
+    for (const text of ["X2D 再通知 OFF", "X2D リマインド オフ", "x2d remind off"]) {
+      expect(resolveCommand(text, TODAY)).toEqual({ kind: "x2dRemind", on: false });
+    }
+    expect(kind("X2D 再通知")).toBe("x2dHelp");
+  });
+
+  it("acknowledges a restock notification", () => {
+    for (const text of ["X2D 了解", "X2D 確認した", "x2d ok"]) {
+      expect(kind(text)).toBe("x2dAck");
+    }
+    // 「確認」 alone still means "check now", not "I have seen it".
+    expect(kind("X2D 確認")).toBe("x2dTest");
+    // And outside the prefix none of this exists.
+    expect(kind("了解")).toBe("unknown");
   });
 
   it("answers anything else after the prefix with the X2D help", () => {
@@ -275,7 +295,9 @@ describe("X2D commands", () => {
 
   it("reserves changes and live fetches for the registered user", () => {
     expect([...X2D_OWNER_COMMANDS].sort()).toEqual([
+      "x2dAck",
       "x2dInterval",
+      "x2dRemind",
       "x2dStart",
       "x2dStop",
       "x2dTest",

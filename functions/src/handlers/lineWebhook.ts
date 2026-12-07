@@ -51,6 +51,11 @@ import {
   getX2dState,
   setX2dEnabled,
   setX2dIntervalMinutes,
+  setX2dRemind,
+  updateX2dState,
+  acknowledgeReminder,
+  claimManualCheck,
+  MANUAL_CHECK_COOLDOWN_MS,
   x2dQuickReply,
   x2dRestockMessage,
   x2dStatusMessage,
@@ -321,12 +326,47 @@ async function execute(
       return [await buildX2dStatusMessage()];
     }
 
+    case "x2dRemind": {
+      await setX2dRemind(command.on);
+      logger.info("X2D reminders updated", { on: command.on });
+      return [await buildX2dStatusMessage()];
+    }
+
+    case "x2dAck": {
+      const acknowledged = await updateX2dState((state) =>
+        acknowledgeReminder(state, Date.now())
+      );
+      const config = await getX2dConfig();
+      return [
+        x2dTextReply(
+          acknowledged
+            ? "確認済みにしました。この入荷についての再通知は止めます。\n次に売り切れ→再入荷したときは、あらためて通知します。"
+            : "いま再通知の対象になっている入荷通知はありません。",
+          config?.enabled ?? false
+        ),
+      ];
+    }
+
     case "x2dTest": {
       // Reads the store right now and shows the result with the real link.
-      // Nothing is stored, so this cannot use up the real notification.
-      const observation = await fetchX2dObservation();
-      const config = await getX2dConfig();
+      // Nothing about the watch is changed, so this cannot use up the real
+      // notification. Each use is one request to the store, so taps in quick
+      // succession are answered from what is already known instead.
+      const allowed = await updateX2dState((state) =>
+        claimManualCheck(state, Date.now())
+      );
+      const [config, state] = await Promise.all([getX2dConfig(), getX2dState()]);
       const enabled = config?.enabled ?? false;
+      if (!allowed) {
+        return [
+          x2dTextReply(
+            `直前に確認したばかりです。ストアへの負荷を抑えるため、${MANUAL_CHECK_COOLDOWN_MS / 1000}秒ほど空けてからもう一度お試しください。`,
+            enabled
+          ),
+          x2dStatusMessage(config, state, Date.now()),
+        ];
+      }
+      const observation = await fetchX2dObservation();
       const summary = x2dTextReply(
         `【X2D テスト】いまの公式ページの判定:\n${describeObservation(observation)}`,
         enabled
@@ -338,25 +378,29 @@ async function execute(
       return [
         summary,
         {
-          ...x2dRestockMessage(observation, Date.now(), { test: true }),
+          ...x2dRestockMessage(observation, Date.now(), {
+            test: true,
+            filament: state?.filament?.summary ?? null,
+          }),
           quickReply: x2dQuickReply(enabled),
         },
       ];
     }
 
-    case "x2dHelp": {
-      const config = await getX2dConfig();
+    case "x2dHelp":
       return [
         x2dTextReply(
-          "X2D監視のコマンド:\n" +
-            "「X2D」状態を表示\n" +
+          "X2D監視は、下のカードのボタンで操作できます。文字で送る場合:\n" +
+            "「X2D」操作カードを表示\n" +
             "「X2D 開始」「X2D 停止」\n" +
             "「X2D テスト」いまの判定と通知の見本\n" +
-            `「X2D 2分」確認間隔（${MIN_INTERVAL_MINUTES}〜${MAX_INTERVAL_MINUTES}分）`,
-          config?.enabled ?? false
+            `「X2D 1分」確認間隔（${MIN_INTERVAL_MINUTES}〜${MAX_INTERVAL_MINUTES}分）\n` +
+            "「X2D 再通知 ON」「X2D 再通知 OFF」\n" +
+            "「X2D 了解」再通知を止める",
+          false
         ),
+        await buildX2dStatusMessage(),
       ];
-    }
 
     case "unknown": {
       // Someone who types something unexpected is usually lost rather than

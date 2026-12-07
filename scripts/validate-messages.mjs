@@ -109,6 +109,21 @@ const x2dObservation = (overrides = {}) => ({
 });
 const x2dCheckedAt = Date.parse("2026-12-10T03:12:00+09:00");
 
+/** A PLA Matte reading, as stored in x2d/state.filament.summary. */
+const x2dFilament = {
+  at: Date.parse("2026-12-10T03:00:00+09:00"),
+  dealOn: true,
+  totalSkus: 42,
+  orderableSkus: 31,
+  qualifyingSkus: 31,
+  qualifyingColors: 25,
+  unitPrices: [
+    { unitYen: 1560, listYen: 2400 },
+    { unitYen: 1885, listYen: 2900 },
+  ],
+  mixable: true,
+};
+
 const slot = (time, marker, seats) => ({ time, marker, seats });
 
 const status = {
@@ -217,11 +232,70 @@ const CASES = {
     x2dCheckedAt,
     { test: true }
   ),
-  "x2d status": x2d.x2dStatusMessage(
-    { enabled: true, intervalMinutes: 2, updatedAt: 0 },
-    { checkedAt: x2dCheckedAt, lastOutcome: "sold_out" },
+  "x2d restock (reminder, acknowledge button, filament note)":
+    x2d.x2dRestockMessage(x2dObservation(), x2dCheckedAt, {
+      reason: "reminder",
+      reminderNumber: 2,
+      remind: true,
+      filament: x2dFilament,
+    }),
+  "x2d restock (filament discount off)": x2d.x2dRestockMessage(
+    x2dObservation(),
+    x2dCheckedAt,
+    { filament: { ...x2dFilament, dealOn: false, qualifyingSkus: 0, unitPrices: [] } }
+  ),
+  "x2d control card (running)": x2d.x2dStatusMessage(
+    { enabled: true, intervalMinutes: 2, remind: true, updatedAt: 0 },
+    {
+      checkedAt: x2dCheckedAt,
+      lastOutcome: "sold_out",
+      lastKnown: {
+        at: x2dCheckedAt,
+        availability: "sold_out",
+        priceYen: 144000,
+        skuId: "764024199424598017",
+        skuCode: "X2D-GIFT2",
+        restockEtaMs: 1796831999000,
+        shipEtdMs: null,
+      },
+      filament: { checkedAt: x2dFilament.at, summary: x2dFilament },
+    },
     x2dCheckedAt
   ),
+  "x2d control card (never checked, stopped)": x2d.x2dStatusMessage(
+    null,
+    null,
+    x2dCheckedAt
+  ),
+  "x2d control card (unknown)": x2d.x2dStatusMessage(
+    { enabled: true, updatedAt: 0 },
+    {
+      checkedAt: x2dCheckedAt,
+      nextCheckAt: x2dCheckedAt + 8 * 60000,
+      lastOutcome: "unknown",
+      lastDetail: "blocked: access was refused (HTTP 403)",
+      failureStreak: 3,
+      pending: {},
+    },
+    x2dCheckedAt
+  ),
+  "x2d control card (after the deadline)": x2d.x2dStatusMessage(
+    { enabled: false, endedReason: "deadline", updatedAt: 0 },
+    null,
+    Date.parse("2026-12-11T00:05:00+09:00")
+  ),
+  "x2d restock date changed": x2d.x2dEtaChangeMessage(
+    1796831999000,
+    1796745599000,
+    x2dCheckedAt
+  ),
+  "x2d filament discount on": x2d.x2dFilamentChangeMessage(x2dFilament),
+  "x2d filament discount off": x2d.x2dFilamentChangeMessage({
+    ...x2dFilament,
+    dealOn: false,
+    qualifyingSkus: 0,
+    unitPrices: [],
+  }),
   "x2d degraded": x2d.x2dDegradedMessage(
     "blocked: access was refused (HTTP 403)",
     x2dCheckedAt

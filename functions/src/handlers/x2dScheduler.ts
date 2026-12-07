@@ -5,6 +5,10 @@
  * switched off or in its night pause, and neither may stop this one. It ticks
  * every minute and decides from `x2d/config` / `x2d/state` whether a check is
  * due. Outside the monitoring period it costs one document read per tick.
+ *
+ * The one-minute schedule is also the ceiling on how often the store is asked:
+ * a tick makes at most one request for the product page (plus, twice an hour,
+ * one for the filament page) and never retries within the tick.
  */
 
 import { randomUUID } from "node:crypto";
@@ -13,12 +17,15 @@ import { defineSecret } from "firebase-functions/params";
 import { logger } from "firebase-functions/v2";
 import {
   LineApiError,
+  fetchFilamentObservation,
   fetchX2dObservation,
   firestoreX2dStore,
   getLineTarget,
   pushMessage,
   runX2dCheck,
   x2dDegradedMessage,
+  x2dEtaChangeMessage,
+  x2dFilamentChangeMessage,
   x2dRestockMessage,
 } from "../lib/index.js";
 
@@ -49,6 +56,7 @@ export const x2dScheduler = onSchedule(
         now: () => Date.now(),
         store: firestoreX2dStore(),
         observe: () => fetchX2dObservation(),
+        observeFilament: () => fetchFilamentObservation(),
         getRecipient: async () => (await getLineTarget())?.userId ?? null,
         push: async (userId, message, retryKey) => {
           try {
@@ -62,9 +70,11 @@ export const x2dScheduler = onSchedule(
             throw err;
           }
         },
-        buildRestockMessage: (observation, checkedAt, reason) =>
-          x2dRestockMessage(observation, checkedAt, { reason }),
+        buildRestockMessage: (observation, { checkedAt, ...options }) =>
+          x2dRestockMessage(observation, checkedAt, options),
         buildDegradedMessage: x2dDegradedMessage,
+        buildEtaChangeMessage: x2dEtaChangeMessage,
+        buildFilamentChangeMessage: x2dFilamentChangeMessage,
         newRetryKey: randomUUID,
         log: (level, message, data) => logger[level](message, data ?? {}),
       });

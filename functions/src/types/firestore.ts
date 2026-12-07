@@ -42,8 +42,13 @@ export interface WatchStateDoc {
 /** x2d/config document */
 export interface X2dConfigDoc {
   enabled: boolean;
-  /** Minutes between checks (1-60). Default 2. */
+  /** Minutes between checks (1-60). Default 1. */
   intervalMinutes?: number;
+  /**
+   * Re-send the restock notification a few times until the user taps
+   * 「確認した」. Off unless switched on: by default one restock is one message.
+   */
+  remind?: boolean;
   /** Why monitoring was switched off automatically, e.g. "deadline". */
   endedReason?: string;
   updatedAt: number;
@@ -56,7 +61,7 @@ export interface X2dPendingNotification {
   createdAt: number;
   /** Another run is sending until this time; 0 once that attempt failed. */
   leaseUntil: number;
-  reason: "restock" | "price_drop";
+  reason: "restock" | "price_drop" | "reminder";
   /** Whether the price was within budget when the key was created. */
   withinBudget: boolean;
   /**
@@ -103,4 +108,41 @@ export interface X2dStateDoc {
   announcedWithinBudget?: boolean;
   pending?: X2dPendingNotification;
   lastNotifiedAt?: number;
+  /**
+   * Follow-ups for the availability that was announced. Exists from the moment
+   * the restock message is delivered until the stock is gone.
+   */
+  reminder?: {
+    /** Reminders delivered so far. */
+    sent: number;
+    /** Earliest time of the next one. */
+    nextAt: number;
+    /** Set when the user tapped 「確認した」: no more reminders. */
+    acknowledgedAt?: number;
+  };
+  /** PLA Matte bulk-discount watch (secondary; checked rarely). */
+  filament?: {
+    checkedAt?: number;
+    nextCheckAt?: number;
+    /** Reason when the last attempt could not be read. */
+    lastDetail?: string;
+    /** The last definite reading. */
+    summary?: X2dFilamentSummary;
+  };
+  /** When the last "restock date changed" message was decided. */
+  lastEtaAlertAt?: number;
+  /** Last on-demand check from LINE, to keep taps from hammering the store. */
+  lastManualCheckAt?: number;
+}
+
+/** What the PLA Matte page said about "six rolls for 35% off". */
+export interface X2dFilamentSummary {
+  at: number;
+  dealOn: boolean;
+  totalSkus: number;
+  orderableSkus: number;
+  qualifyingSkus: number;
+  qualifyingColors: number;
+  unitPrices: Array<{ unitYen: number; listYen: number }>;
+  mixable: boolean;
 }

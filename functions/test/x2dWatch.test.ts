@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import type { LineMessage, X2dConfigDoc, X2dStateDoc } from "../src/types/index.js";
+import type { FilamentKnown, FilamentObservation } from "../src/lib/x2dFilament.js";
 import {
   X2D_TARGET,
   parseX2dPage,
@@ -9,12 +10,21 @@ import {
 } from "../src/lib/x2dPage.js";
 import {
   DEGRADED_AFTER_MS,
+  ETA_ALERT_MIN_GAP_MS,
+  FILAMENT_CHECK_INTERVAL_MS,
+  MANUAL_CHECK_COOLDOWN_MS,
+  MAX_REMINDERS,
+  REMINDER_INTERVAL_MS,
+  acknowledgeReminder,
+  applyFilamentObservation,
   applyObservation,
   backoffMs,
+  claimManualCheck,
   claimTick,
   clampX2dInterval,
   completeNotification,
   runX2dCheck,
+  type RestockContext,
   type X2dDeps,
   type X2dStore,
 } from "../src/lib/x2dWatch.js";
@@ -43,6 +53,34 @@ const TIMEOUT: X2dUnknown = {
   reason: "timeout",
   detail: "no response within 15000 ms",
 };
+/** The same sold-out page with the announced restock date moved a day earlier. */
+const SOLD_OUT_EARLIER: X2dKnown = {
+  ...SOLD_OUT,
+  restockEtaMs: (SOLD_OUT.restockEtaMs ?? 0) - 24 * 60 * 60_000,
+};
+/** PLA Matte as it was on 2026-12-07: six rolls get 35% off, every colour. */
+const DEAL_ON: FilamentKnown = {
+  kind: "known",
+  dealOn: true,
+  totalSkus: 42,
+  orderableSkus: 31,
+  qualifyingSkus: 31,
+  qualifyingColors: 25,
+  unitPrices: [
+    { unitYen: 1560, listYen: 2400 },
+    { unitYen: 1885, listYen: 2900 },
+  ],
+  mixable: true,
+};
+const DEAL_OFF: FilamentKnown = {
+  ...DEAL_ON,
+  dealOn: false,
+  qualifyingSkus: 0,
+  qualifyingColors: 0,
+  unitPrices: [],
+};
+/** The options most pure-function tests use: 2-minute interval, no reminders. */
+const PLAIN = { intervalMs: 2 * 60_000, remind: false };
 
 /** In-memory stand-in for x2d/config and x2d/state. */
 function memoryStore(config: X2dConfigDoc | null = { enabled: true, updatedAt: 0 }) {
@@ -71,6 +109,13 @@ interface Harness {
   clock: { now: number };
   observations: X2dObservation[];
   observeCalls: number;
+  /** What the filament page shows on successive checks; the last repeats. */
+  filament: FilamentObservation[];
+  filamentCalls: number;
+  /** Network-facing calls in the order they happened. */
+  events: string[];
+  /** What each restock message was built from. */
+  contexts: RestockContext[];
   pushes: Array<{ userId: string; message: LineMessage; retryKey?: string }>;
   /** The check time each restock message was built with. */
   messageTimes: number[];
@@ -98,6 +143,10 @@ function harness(
     clock: { now: START },
     observations,
     observeCalls: 0,
+    filament: [DEAL_ON],
+    filamentCalls: 0,
+    events: [],
+    contexts: [],
     pushes: [],
     messageTimes: [],
     pushScript: [],
@@ -115,25 +164,39 @@ function harness(
     observe: async () => {
       const index = Math.min(h.observeCalls, h.observations.length - 1);
       h.observeCalls++;
+      h.events.push("observe");
       return h.observations[index];
+    },
+    observeFilament: async () => {
+      const index = Math.min(h.filamentCalls, h.filament.length - 1);
+      h.filamentCalls++;
+      h.events.push("filament");
+      return h.filament[index];
     },
     getRecipient: async () => h.recipient,
     push: async (userId, message, retryKey) => {
       h.pushes.push({ userId, message, retryKey });
+      h.events.push("push");
       const scripted = h.pushScript.shift() ?? "delivered";
       if (scripted instanceof Error) {
         throw scripted;
       }
       return scripted;
     },
-    buildRestockMessage: (observation, checkedAt, reason) => {
-      h.messageTimes.push(checkedAt);
+    buildRestockMessage: (observation, context) => {
+      h.messageTimes.push(context.checkedAt);
+      h.contexts.push(context);
       return {
         type: "text",
-        text: `${reason}:${observation.availability}:${observation.priceYen}`,
+        text: `${context.reason}:${observation.availability}:${observation.priceYen}`,
       };
     },
     buildDegradedMessage: (detail) => ({ type: "text", text: `degraded:${detail}` }),
+    buildEtaChangeMessage: (from, to) => ({ type: "text", text: `eta:${from}:${to}` }),
+    buildFilamentChangeMessage: (summary) => ({
+      type: "text",
+      text: `filament:${summary.dealOn ? "on" : "off"}`,
+    }),
     newRetryKey: () => `key-${++keys}`,
     log: () => undefined,
   };
@@ -352,7 +415,7 @@ describe("runX2dCheck: concurrent runs", () => {
 
   it("does not send twice when a second run decides while the first is still sending", () => {
     // Two runs got past the tick claim (e.g. a slow run and the next tick).
-    const first = applyObservation({}, IN_STOCK, START, 2 * MINUTE, () => "key-a");
+    const first = applyObservation({}, IN_STOCK, START, PLAIN, () => "key-a");
     expect(first.result.notify).toEqual({
       retryKey: "key-a",
       reason: "restock",
@@ -363,7 +426,7 @@ describe("runX2dCheck: concurrent runs", () => {
       first.state,
       IN_STOCK,
       START + 5_000,
-      2 * MINUTE,
+      PLAIN,
       () => "key-b"
     );
     expect(second.result.notify).toBeNull();
@@ -371,12 +434,12 @@ describe("runX2dCheck: concurrent runs", () => {
   });
 
   it("lets a later run take over with the same key once a stuck send's lease expires", () => {
-    const first = applyObservation({}, IN_STOCK, START, 2 * MINUTE, () => "key-a");
+    const first = applyObservation({}, IN_STOCK, START, PLAIN, () => "key-a");
     const later = applyObservation(
       first.state,
       IN_STOCK,
       START + 2 * MINUTE,
-      2 * MINUTE,
+      PLAIN,
       () => "key-b"
     );
     expect(later.result.notify).toEqual({
@@ -451,8 +514,8 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
         last = minute;
       }
     }
-    // 2-minute interval: 4, 8, 16, then capped at 30 minutes.
-    expect(gaps.slice(1, 6)).toEqual([4, 8, 16, 30, 30]);
+    // 1-minute interval: 2, 4, 8, 16, then capped at 30 minutes.
+    expect(gaps.slice(1, 7)).toEqual([2, 4, 8, 16, 30, 30]);
     expect(restockPushes(h)).toHaveLength(0);
   });
 
@@ -514,6 +577,241 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
   });
 });
 
+describe("runX2dCheck: reminders (opt-in)", () => {
+  const REMIND: X2dConfigDoc = { enabled: true, remind: true, updatedAt: 0 };
+
+  it("sends one message per restock unless reminders are switched on", async () => {
+    const h = harness([IN_STOCK]);
+    for (let minute = 0; minute < 30; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(h.pushes).toHaveLength(1);
+  });
+
+  it("repeats a few times, a few minutes apart, then stops by itself", async () => {
+    const h = harness([IN_STOCK], REMIND);
+    const sentAt: number[] = [];
+    for (let minute = 0; minute < 40; minute++) {
+      const before = h.pushes.length;
+      await h.tickAfter(MINUTE);
+      if (h.pushes.length > before) {
+        sentAt.push(minute);
+      }
+    }
+    expect(texts(h)).toEqual([
+      "restock:orderable:144000",
+      ...Array.from({ length: MAX_REMINDERS }, () => "reminder:orderable:144000"),
+    ]);
+    expect(sentAt).toEqual([0, 3, 6, 9]);
+    expect(REMINDER_INTERVAL_MS).toBe(3 * MINUTE);
+    expect(h.contexts.map((context) => context.reminderNumber)).toEqual([
+      undefined,
+      1,
+      2,
+      3,
+    ]);
+    // Every reminder is its own message with its own idempotency key.
+    expect(new Set(h.pushes.map((push) => push.retryKey)).size).toBe(4);
+  });
+
+  it("stops as soon as the user acknowledges", async () => {
+    const h = harness([IN_STOCK], REMIND);
+    await h.tick();
+    await h.tickAfter(3 * MINUTE);
+    expect(h.pushes).toHaveLength(2);
+
+    const acknowledged = await h.store.updateState((state) =>
+      acknowledgeReminder(state, h.clock.now)
+    );
+    expect(acknowledged).toBe(true);
+    for (let minute = 0; minute < 20; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(h.pushes).toHaveLength(2);
+    // Nothing left to acknowledge the second time.
+    expect(acknowledgeReminder(h.store.state, h.clock.now).result).toBe(false);
+  });
+
+  it("reminds again for a new restock after an acknowledged one sold out", async () => {
+    const h = harness([IN_STOCK, SOLD_OUT, IN_STOCK], REMIND);
+    await h.tick();
+    await h.store.updateState((state) => acknowledgeReminder(state, h.clock.now));
+    await h.tickAfter(MINUTE); // sold out
+    expect(h.store.state.reminder).toBeUndefined();
+    for (let minute = 0; minute < 5; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(texts(h)).toEqual([
+      "restock:orderable:144000",
+      "restock:orderable:144000",
+      "reminder:orderable:144000",
+    ]);
+  });
+
+  it("does not nag about a price above the limit", async () => {
+    const h = harness([OVER_BUDGET], REMIND);
+    for (let minute = 0; minute < 20; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(texts(h)).toEqual(["restock:orderable:150000"]);
+  });
+
+  it("does not remind while the store cannot be read", async () => {
+    const h = harness([IN_STOCK, TIMEOUT], REMIND);
+    await h.tick();
+    for (let minute = 0; minute < 10; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(restockPushes(h)).toHaveLength(1);
+  });
+
+  it("retries a failed reminder with the same key and counts it once", async () => {
+    const h = harness([IN_STOCK], REMIND);
+    await h.tick();
+    h.pushScript = [new Error("LINE push failed: 500")];
+    await h.tickAfter(3 * MINUTE);
+    await h.tickAfter(MINUTE);
+
+    expect(h.pushes).toHaveLength(3);
+    expect(h.pushes[2].retryKey).toBe(h.pushes[1].retryKey);
+    expect(h.pushes[2].retryKey).not.toBe(h.pushes[0].retryKey);
+    expect(h.store.state.reminder).toMatchObject({ sent: 1 });
+    expect(h.store.state.announced).toBe(true);
+  });
+});
+
+describe("runX2dCheck: restock date heads-up", () => {
+  it("tells the user when the announced restock date moves", async () => {
+    const h = harness([SOLD_OUT, SOLD_OUT, SOLD_OUT_EARLIER, SOLD_OUT_EARLIER]);
+    for (let i = 0; i < 4; i++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(texts(h)).toEqual([
+      `eta:${SOLD_OUT.restockEtaMs}:${SOLD_OUT_EARLIER.restockEtaMs}`,
+    ]);
+    // Informational: no idempotency key, and it is not a restock.
+    expect(restockPushes(h)).toHaveLength(0);
+    expect(h.store.state.announced).toBe(false);
+  });
+
+  it("does not report the date seen on the very first check as a change", async () => {
+    const h = harness([SOLD_OUT]);
+    await h.tick();
+    expect(h.pushes).toHaveLength(0);
+  });
+
+  it("is not drawn into a flood when the store alternates between two dates", async () => {
+    const flapping = Array.from({ length: 20 }, (_, index) =>
+      index % 2 === 0 ? SOLD_OUT : SOLD_OUT_EARLIER
+    );
+    const h = harness(flapping);
+    for (let i = 0; i < 20; i++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(h.pushes).toHaveLength(1);
+    expect(ETA_ALERT_MIN_GAP_MS).toBeGreaterThanOrEqual(30 * MINUTE);
+  });
+});
+
+describe("runX2dCheck: PLA Matte side check", () => {
+  it("sends the restock message before it looks at the filament page", async () => {
+    const h = harness([IN_STOCK]);
+    await h.tick();
+    expect(h.events).toEqual(["observe", "push", "filament"]);
+  });
+
+  it("looks at the filament page at most once in 30 minutes", async () => {
+    const h = harness([SOLD_OUT]);
+    for (let minute = 0; minute < 60; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(h.filamentCalls).toBe(2);
+    expect(FILAMENT_CHECK_INTERVAL_MS).toBe(30 * MINUTE);
+  });
+
+  it("leaves the filament page alone while the store is failing", async () => {
+    const h = harness([TIMEOUT]);
+    for (let minute = 0; minute < 120; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    expect(h.filamentCalls).toBe(0);
+  });
+
+  it("stays quiet about the first reading and reports a later change once", async () => {
+    const h = harness([SOLD_OUT]);
+    h.filament = [DEAL_ON, DEAL_ON, DEAL_OFF, DEAL_OFF, DEAL_ON];
+    const seen: string[][] = [];
+    for (let i = 0; i < 5; i++) {
+      await h.tickAfter(30 * MINUTE);
+      seen.push(texts(h));
+    }
+    expect(seen[1]).toEqual([]);
+    expect(seen[3]).toEqual(["filament:off"]);
+    expect(seen[4]).toEqual(["filament:off", "filament:on"]);
+  });
+
+  it("keeps the last definite reading when the filament page cannot be read", async () => {
+    const h = harness([SOLD_OUT]);
+    h.filament = [DEAL_ON, TIMEOUT, DEAL_ON];
+    for (let i = 0; i < 3; i++) {
+      await h.tickAfter(30 * MINUTE);
+    }
+    expect(h.pushes).toHaveLength(0);
+    expect(h.store.state.filament?.summary).toMatchObject({ dealOn: true });
+    expect(h.store.state.filament?.lastDetail).toBeUndefined();
+    // And the printer watch itself was not slowed down by the failure.
+    expect(h.store.state.failureStreak).toBe(0);
+  });
+
+  it("puts the latest filament reading on the restock message", async () => {
+    const h = harness([SOLD_OUT, IN_STOCK]);
+    await h.tick();
+    await h.tickAfter(MINUTE);
+    expect(h.contexts).toHaveLength(1);
+    expect(h.contexts[0].filament).toMatchObject({
+      dealOn: true,
+      qualifyingColors: 25,
+      at: START,
+    });
+  });
+
+  it("records an unknown reading without inventing a change", () => {
+    const first = applyFilamentObservation({}, DEAL_ON, START);
+    expect(first.result).toBeNull();
+    const failed = applyFilamentObservation(first.state, TIMEOUT, START + MINUTE);
+    expect(failed.result).toBeNull();
+    expect(failed.state.filament).toMatchObject({
+      checkedAt: START + MINUTE,
+      lastDetail: "timeout: no response within 15000 ms",
+      summary: { dealOn: true, at: START },
+    });
+  });
+});
+
+describe("load on the store", () => {
+  it("makes at most one product-page request a minute, whatever the stock", async () => {
+    for (const observations of [[SOLD_OUT], [IN_STOCK], [TIMEOUT]]) {
+      const h = harness(observations, { enabled: true, remind: true, updatedAt: 0 });
+      // Ticks arriving twice as often as scheduled must not double the load.
+      for (let i = 0; i < 240; i++) {
+        await h.tickAfter(MINUTE / 2);
+      }
+      expect(h.observeCalls).toBeLessThanOrEqual(120);
+      expect(h.filamentCalls).toBeLessThanOrEqual(4);
+    }
+  });
+
+  it("answers repeated on-demand checks from LINE at most once per cooldown", () => {
+    const first = claimManualCheck({}, START);
+    expect(first.result).toBe(true);
+    const again = claimManualCheck(first.state, START + 5_000);
+    expect(again.result).toBe(false);
+    expect(
+      claimManualCheck(first.state, START + MANUAL_CHECK_COOLDOWN_MS).result
+    ).toBe(true);
+  });
+});
+
 describe("pure helpers", () => {
   it("claimTick refuses a tick before nextCheckAt, with slack for jitter", () => {
     const state: X2dStateDoc = { nextCheckAt: START + 2 * MINUTE };
@@ -532,19 +830,19 @@ describe("pure helpers", () => {
   });
 
   it("clampX2dInterval keeps the interval between 1 and 60 minutes", () => {
-    expect(clampX2dInterval(undefined)).toBe(2);
+    expect(clampX2dInterval(undefined)).toBe(1);
     expect(clampX2dInterval(0)).toBe(1);
     expect(clampX2dInterval(1)).toBe(1);
     expect(clampX2dInterval(999)).toBe(60);
-    expect(clampX2dInterval(NaN)).toBe(2);
+    expect(clampX2dInterval(NaN)).toBe(1);
   });
 
   it("the budget is 144,000 yen inclusive", () => {
     expect(X2D_TARGET.maxPriceYen).toBe(144_000);
     expect(IN_STOCK.priceYen).toBe(144_000);
-    const h = applyObservation({}, IN_STOCK, START, MINUTE, () => "k");
+    const h = applyObservation({}, IN_STOCK, START, PLAIN, () => "k");
     expect(h.state.pending?.withinBudget).toBe(true);
-    const over = applyObservation({}, OVER_BUDGET, START, MINUTE, () => "k");
+    const over = applyObservation({}, OVER_BUDGET, START, PLAIN, () => "k");
     expect(over.state.pending?.withinBudget).toBe(false);
   });
 });

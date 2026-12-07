@@ -12,6 +12,9 @@
  *   node scripts/x2d/check.mjs
  *   node scripts/x2d/check.mjs --from saved-page.html      # interpret a saved page
  *   node scripts/x2d/check.mjs --save-fixture out.html     # write a trimmed capture
+ *   node scripts/x2d/check.mjs --filament                  # the PLA Matte bulk-discount check instead
+ *
+ * Each run is one request to the store. Do not loop it.
  */
 
 import { readFile, writeFile } from "node:fs/promises";
@@ -19,11 +22,31 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const buildPath = resolve(here, "../../functions/lib/lib/x2dPage.js");
+const filament = process.argv.includes("--filament");
+const buildPath = resolve(
+  here,
+  `../../functions/lib/lib/${filament ? "x2dFilament" : "x2dPage"}.js`
+);
 
 let lib;
 try {
-  lib = await import(pathToFileURL(buildPath).href);
+  const loaded = await import(pathToFileURL(buildPath).href);
+  // The same three things for either page: where, how to read, how to fetch.
+  lib = filament
+    ? {
+        url: loaded.FILAMENT_FETCH_URL,
+        pageUrl: loaded.FILAMENT_TARGET.productUrl,
+        seoCode: loaded.FILAMENT_TARGET.seoCode,
+        parse: loaded.parseFilamentPage,
+        fetchObservation: loaded.fetchFilamentObservation,
+      }
+    : {
+        url: loaded.X2D_FETCH_URL,
+        pageUrl: loaded.X2D_TARGET.productUrl,
+        seoCode: loaded.X2D_TARGET.seoCode,
+        parse: loaded.parseX2dPage,
+        fetchObservation: loaded.fetchX2dObservation,
+      };
 } catch {
   console.error(
     `Cannot load ${buildPath}.\nRun: npm --prefix functions run build`
@@ -41,7 +64,7 @@ const JSON_LD = /<script[^>]*type="application\/ld\+json"[^>]*>[\s\S]*?<\/script
 
 /**
  * Cuts a ~1.3 MB page down to the part the check reads: the JSON-LD block and
- * the run of data chunks that defines the X2D product and its SKUs. The chunks
+ * the run of data chunks that defines the product and its SKUs. The chunks
  * are kept verbatim and contiguous, so the result is real page data, not a
  * hand-written imitation.
  */
@@ -52,7 +75,7 @@ function trimForFixture(html) {
     .filter(
       ({ chunk }) =>
         chunk.length < 20_000 &&
-        (chunk.includes('\\"seoCode\\":\\"x2d\\"') ||
+        (chunk.includes(`\\"seoCode\\":\\"${lib.seoCode}\\"`) ||
           chunk.includes("productSkuPropertyList"))
     )
     .map(({ index }) => index);
@@ -66,7 +89,7 @@ function trimForFixture(html) {
   const jsonLd = [...html.matchAll(JSON_LD)].map((match) => match[0]);
   return [
     "<!DOCTYPE html>",
-    "<!-- Trimmed capture of https://jp.store.bambulab.com/products/x2d",
+    `<!-- Trimmed capture of ${lib.pageUrl}`,
     "     (scripts/x2d/check.mjs --save-fixture). Data chunks are verbatim. -->",
     '<html lang="ja"><head><meta charset="utf-8"></head><body>',
     ...jsonLd,
@@ -83,11 +106,11 @@ let html;
 let observation;
 if (from) {
   html = await readFile(from, "utf8");
-  observation = lib.parseX2dPage(html);
+  observation = lib.parse(html);
 } else {
-  console.error(`GET ${lib.X2D_FETCH_URL}`);
+  console.error(`GET ${lib.url}`);
   // Capture the body on the way through so it can be saved as a fixture.
-  observation = await lib.fetchX2dObservation(async (url, init) => {
+  observation = await lib.fetchObservation(async (url, init) => {
     const response = await fetch(url, init);
     console.error(
       `HTTP ${response.status}  locale=${response.headers.get("x-request-locale") ?? "?"}`
@@ -111,7 +134,7 @@ if (saveFixture) {
     process.exit(1);
   }
   const trimmed = trimForFixture(html);
-  const check = lib.parseX2dPage(trimmed);
+  const check = lib.parse(trimmed);
   if (JSON.stringify(check) !== JSON.stringify(observation)) {
     console.error("The trimmed page reads differently from the full one; not saved.");
     process.exit(1);

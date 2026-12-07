@@ -118,6 +118,8 @@ export const X2D_OWNER_COMMANDS: ReadonlySet<Command["kind"]> = new Set([
   "x2dStop",
   "x2dInterval",
   "x2dTest",
+  "x2dRemind",
+  "x2dAck",
 ]);
 
 /**
@@ -164,6 +166,10 @@ export type Command =
   | { kind: "x2dStop" }
   | { kind: "x2dTest" }
   | { kind: "x2dInterval"; minutes: number }
+  /** Repeat the restock notification until acknowledged (opt-in). */
+  | { kind: "x2dRemind"; on: boolean }
+  /** 「確認した」: the restock notification was seen; stop repeating it. */
+  | { kind: "x2dAck" }
   | { kind: "x2dHelp" }
   | { kind: "unknown" };
 
@@ -213,8 +219,16 @@ const X2D_SUBCOMMANDS: Record<string, Command> = {
   stop: { kind: "x2dStop" },
   テスト: { kind: "x2dTest" },
   確認: { kind: "x2dTest" },
+  今すぐ確認: { kind: "x2dTest" },
   test: { kind: "x2dTest" },
+  了解: { kind: "x2dAck" },
+  確認した: { kind: "x2dAck" },
+  ok: { kind: "x2dAck" },
+  ack: { kind: "x2dAck" },
 };
+
+/** 「X2D 再通知 ON」「X2D リマインド オフ」 */
+const X2D_REMIND_PATTERN = /^(?:再通知|リマインド|remind)\s*(on|off|オン|オフ)$/;
 
 /**
  * Resolves the "X2D ..." family. Everything for the printer watch sits behind
@@ -232,6 +246,10 @@ function resolveX2dCommand(rawText: string): Command | null {
   const rest = match[1].trim().toLowerCase();
   if (Object.hasOwn(X2D_SUBCOMMANDS, rest)) {
     return X2D_SUBCOMMANDS[rest];
+  }
+  const remind = rest.match(X2D_REMIND_PATTERN);
+  if (remind) {
+    return { kind: "x2dRemind", on: remind[1] === "on" || remind[1] === "オン" };
   }
   const interval = rest.match(/^(?:間隔\s*)?(\d+)\s*分?$/);
   if (interval) {

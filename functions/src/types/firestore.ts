@@ -35,82 +35,116 @@ export interface WatchStateDoc {
 }
 
 /* ------------------------------------------------------------------ *
- * X2D Combo restock watch. Kept in its own documents so the sauna watch
- * (watch/config, watch/state) and this one never read or write each other.
+ * Stock watch (restock / bulk-discount notifications for store products).
+ * Kept in its own documents so the sauna watch (watch/config, watch/state)
+ * and this one never read or write each other.
  * ------------------------------------------------------------------ */
 
-/** x2d/config document */
-export interface X2dConfigDoc {
-  enabled: boolean;
+/** What is being waited for on a product page. */
+export type StockTarget =
+  /** One configuration of the product becomes orderable. */
+  | {
+      type: "variant";
+      /** The store's id of that configuration. This is what identifies it. */
+      skuId: string;
+      /** Its name when it was registered, e.g. "X2D AMS Combo". */
+      name: string;
+      /** Its SKU code when it was registered. A change is flagged, not fatal. */
+      skuCode?: string | null;
+    }
+  /** A quantity discount applies to everything that can be ordered. */
+  | { type: "bulk"; quantity: number; minDiscountPercent: number };
+
+/**
+ * One watched item, at stockItems/{id}. Written by the LINE commands, read by
+ * the scheduler; the scheduler only ever switches `enabled` off.
+ */
+export interface StockItemDoc {
+  /** Short number the user refers to it by: "1", "2", … */
+  id: string;
+  /** Which site adapter reads the page, e.g. "bambulab-jp". */
+  site: string;
+  /** Canonical product page, without query string. */
+  url: string;
+  productName: string;
+  /** Name used in headlines, e.g. "X2D AMS Combo". */
+  label: string;
+  target: StockTarget;
+  /** Variant only: at or under this is "within budget". Absent: any price. */
+  maxPriceYen?: number;
+  /** Monitoring ends (and the store is left alone) from this moment. */
+  deadlineMs?: number;
   /** Minutes between checks (1-60). Default 1. */
   intervalMinutes?: number;
   /**
-   * Re-send the restock notification a few times until the user taps
-   * 「確認した」. Off unless switched on: by default one restock is one message.
+   * Re-send the notification a few times until the user taps 「確認した」.
+   * Off unless switched on: by default one restock is one message.
    */
   remind?: boolean;
+  enabled: boolean;
   /** Why monitoring was switched off automatically, e.g. "deadline". */
   endedReason?: string;
+  createdAt: number;
   updatedAt: number;
 }
 
-/** A restock notification that has been decided on but not yet confirmed sent. */
-export interface X2dPendingNotification {
-  /** Sent as X-Line-Retry-Key so a retried push cannot be delivered twice. */
+/** A notification that has been decided on but not yet confirmed as sent. */
+export interface StockPendingNotification {
+  /** Sent as X-Line-Retry-Key so a resend cannot be delivered twice. */
   retryKey: string;
   createdAt: number;
-  /** Another run is sending until this time; 0 once that attempt failed. */
+  /** Another run may take over sending after this time. */
   leaseUntil: number;
   reason: "restock" | "price_drop" | "reminder";
   /** Whether the price was within budget when the key was created. */
   withinBudget: boolean;
-  /**
-   * LINE requires a retried request to be identical to the original. The
-   * message is rebuilt from the observation plus this timestamp, and the key
-   * is only reused while `fingerprint` (what the message says) is unchanged.
-   */
+  /** Check time printed in the message; a resend must print the same one. */
   checkedAt: number;
+  /** What the message says about the store. A resend must say the same. */
   fingerprint: string;
 }
 
-/** x2d/state document */
-export interface X2dStateDoc {
-  /** When the last check was attempted. */
+/** Details of a bulk-discount reading, kept for the status card. */
+export interface StockBulkSummary {
+  totalSkus: number;
+  orderableSkus: number;
+  qualifyingSkus: number;
+  unitPrices: Array<{ unitYen: number; listYen: number }>;
+  mixable: boolean;
+}
+
+/** Scheduler state of one item, at stockStates/{id}. */
+export interface StockStateDoc {
   checkedAt?: number;
-  /** Earliest time of the next check (interval, or backoff after a failure). */
+  /** Earliest time of the next check; grows while the store keeps failing. */
   nextCheckAt?: number;
-  /** Result of the last attempt: an availability, or "unknown". */
+  /** Status of the last check: an availability, "deal_on"/"deal_off" or "unknown". */
   lastOutcome?: string;
-  /** Human-readable reason when the last attempt was "unknown". */
+  /** Reason when the last check was unknown. */
   lastDetail?: string;
   /** The last definite reading. */
   lastKnown?: {
     at: number;
-    availability: string;
+    status: string;
     priceYen: number | null;
-    skuId: string;
-    skuCode: string | null;
     restockEtaMs: number | null;
-    shipEtdMs: number | null;
+    bulk?: StockBulkSummary;
   };
-  /** Consecutive attempts that ended "unknown". */
   failureStreak?: number;
-  /** When the current run of "unknown" began. */
   failureSince?: number;
-  /** Whether the user was told that checks keep failing (once per run). */
+  /** The "cannot read the store" warning was sent for the current outage. */
   degradedAlerted?: boolean;
   /**
-   * True once the current availability has been announced. Only a definite
-   * "not orderable" reading clears it; "unknown" leaves it alone.
+   * The current availability has been announced. Cleared only by a definite
+   * "not available" reading — never by an unknown one.
    */
   announced?: boolean;
-  /** True once an in-budget price has been announced for this availability. */
   announcedWithinBudget?: boolean;
-  pending?: X2dPendingNotification;
+  pending?: StockPendingNotification;
   lastNotifiedAt?: number;
   /**
    * Follow-ups for the availability that was announced. Exists from the moment
-   * the restock message is delivered until the stock is gone.
+   * the notification is delivered until the availability ends.
    */
   reminder?: {
     /** Reminders delivered so far. */
@@ -120,29 +154,14 @@ export interface X2dStateDoc {
     /** Set when the user tapped 「確認した」: no more reminders. */
     acknowledgedAt?: number;
   };
-  /** PLA Matte bulk-discount watch (secondary; checked rarely). */
-  filament?: {
-    checkedAt?: number;
-    nextCheckAt?: number;
-    /** Reason when the last attempt could not be read. */
-    lastDetail?: string;
-    /** The last definite reading. */
-    summary?: X2dFilamentSummary;
-  };
   /** When the last "restock date changed" message was decided. */
   lastEtaAlertAt?: number;
-  /** Last on-demand check from LINE, to keep taps from hammering the store. */
-  lastManualCheckAt?: number;
 }
 
-/** What the PLA Matte page said about "six rolls for 35% off". */
-export interface X2dFilamentSummary {
-  at: number;
-  dealOn: boolean;
-  totalSkus: number;
-  orderableSkus: number;
-  qualifyingSkus: number;
-  qualifyingColors: number;
-  unitPrices: Array<{ unitYen: number; listYen: number }>;
-  mixable: boolean;
+/** Shared bookkeeping for on-demand requests from LINE, at stock/meta. */
+export interface StockMetaDoc {
+  /** Last on-demand page request, to keep taps from hammering a store. */
+  lastManualFetchAt?: number;
+  /** The product listing last shown, so that 「監視する」 needs no second request. */
+  listing?: { url: string; at: number; json: string };
 }

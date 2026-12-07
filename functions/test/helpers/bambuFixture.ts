@@ -1,14 +1,16 @@
 /**
- * Helpers for editing the captured X2D product page.
+ * Captured Bambu Lab store pages, and helpers for editing them.
  *
- * The fixture is a trimmed capture of the real page (sold out, restock date
- * announced). Other situations are produced by changing individual fields of
+ * The X2D fixture is a trimmed capture of the real page (sold out, restock
+ * date announced); the PLA Matte one of the real page with its quantity
+ * discount on. Other situations are produced by changing individual fields of
  * that real data, so every scenario keeps the page's true structure — row
  * references, inline copies, JSON-LD — instead of a hand-written imitation.
  */
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { StockItemDoc } from "../../src/types/index.js";
 
 export const COMBO_ID = "764024199424598017";
 export const SINGLE_ID = "764024199420403716";
@@ -21,6 +23,62 @@ export const CAPTURED = readFileSync(
   fileURLToPath(new URL("../fixtures/x2d-jp-combo-soldout.html", import.meta.url)),
   "utf8"
 );
+
+/**
+ * A trimmed capture of the real PLA Matte page on 2026-12-07 JST: 42 SKUs,
+ * 31 of them orderable, every one in the same quantity-discount promotion
+ * (2+ 25%, 4+ 30%, 6+ 35%, 10+ 45%).
+ */
+export const PLA_MATTE = readFileSync(
+  fileURLToPath(new URL("../fixtures/pla-matte-jp-deal-on.html", import.meta.url)),
+  "utf8"
+);
+
+export const X2D_URL = "https://jp.store.bambulab.com/products/x2d";
+export const PLA_MATTE_URL =
+  "https://jp.store.bambulab.com/products/pla-matte-filament";
+
+/** The Combo as it would be registered from the captured page. */
+export const COMBO_TARGET = {
+  type: "variant",
+  skuId: COMBO_ID,
+  name: "X2D AMS Combo",
+  skuCode: "X2D-GIFT2",
+} as const;
+
+/** "Six or more at 35% off", the PLA Matte deal. */
+export const SIX_FOR_35 = {
+  type: "bulk",
+  quantity: 6,
+  minDiscountPercent: 35,
+} as const;
+
+/** The watch item for the Combo: budget 144,000 yen, as first used. */
+export const X2D_ITEM: StockItemDoc = {
+  id: "1",
+  site: "bambulab-jp",
+  url: X2D_URL,
+  productName: "【感謝祭特価】Bambu Lab X2D",
+  label: "X2D AMS Combo",
+  target: COMBO_TARGET,
+  maxPriceYen: 144_000,
+  enabled: true,
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+/** The watch item for the PLA Matte quantity discount. */
+export const PLA_ITEM: StockItemDoc = {
+  id: "2",
+  site: "bambulab-jp",
+  url: PLA_MATTE_URL,
+  productName: "PLA マット",
+  label: "PLA マット",
+  target: SIX_FOR_35,
+  enabled: true,
+  createdAt: 0,
+  updatedAt: 0,
+};
 
 type Patch = Record<string, unknown>;
 

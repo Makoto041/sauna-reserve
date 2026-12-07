@@ -1,177 +1,214 @@
-import { describe, it, expect, vi } from "vitest";
-import type { LineMessage, X2dConfigDoc, X2dStateDoc } from "../src/types/index.js";
-import type { FilamentKnown, FilamentObservation } from "../src/lib/x2dFilament.js";
-import {
-  X2D_TARGET,
-  parseX2dPage,
-  type X2dKnown,
-  type X2dObservation,
-  type X2dUnknown,
-} from "../src/lib/x2dPage.js";
+import { describe, it, expect } from "vitest";
+import type {
+  LineMessage,
+  StockItemDoc,
+  StockStateDoc,
+} from "../src/types/index.js";
+import { observeBambuBulk, observeBambuVariant } from "../src/lib/stockBambu.js";
+import type {
+  BulkKnown,
+  StockObservation,
+  StockUnknown,
+  VariantKnown,
+} from "../src/lib/stockPage.js";
 import {
   DEGRADED_AFTER_MS,
   ETA_ALERT_MIN_GAP_MS,
-  FILAMENT_CHECK_INTERVAL_MS,
-  MANUAL_CHECK_COOLDOWN_MS,
+  MANUAL_FETCH_COOLDOWN_MS,
+  MAX_FETCHES_PER_HOST_PER_TICK,
+  MAX_FETCHES_PER_TICK,
   MAX_REMINDERS,
   REMINDER_INTERVAL_MS,
   acknowledgeReminder,
-  applyFilamentObservation,
   applyObservation,
   backoffMs,
-  claimManualCheck,
+  claimManualFetch,
   claimTick,
-  clampX2dInterval,
+  clampStockInterval,
   completeNotification,
-  runX2dCheck,
-  type RestockContext,
-  type X2dDeps,
-  type X2dStore,
-} from "../src/lib/x2dWatch.js";
+  runStockTick,
+  statusOf,
+  type ItemOutcome,
+  type NotificationContext,
+  type PushResult,
+  type StockDeps,
+  type StockStore,
+  type TickResult,
+} from "../src/lib/stockWatch.js";
 import {
   CAPTURED,
+  COMBO_TARGET,
+  PLA_ITEM,
+  PLA_MATTE,
+  PLA_MATTE_URL,
+  SIX_FOR_35,
+  X2D_ITEM,
+  X2D_URL,
   comboInStock,
   comboPreorder,
   onlySingleInStock,
-} from "./helpers/x2dFixture.js";
+} from "./helpers/bambuFixture.js";
 
 const MINUTE = 60_000;
 /** 2026-12-09 03:00 JST: inside the monitoring period, in the small hours. */
 const START = Date.parse("2026-12-09T03:00:00+09:00");
+/** The Combo's sale ended on 2026-12-10 23:59 JST. */
+const DEADLINE = Date.parse("2026-12-11T00:00:00+09:00");
 
-function observe(html: string): X2dObservation {
-  return parseX2dPage(html);
+function observe(html: string): StockObservation {
+  return observeBambuVariant(html, X2D_URL, COMBO_TARGET);
 }
 
-const SOLD_OUT = observe(CAPTURED) as X2dKnown;
-const IN_STOCK = observe(comboInStock()) as X2dKnown;
-const OVER_BUDGET = observe(comboInStock(CAPTURED, 150_000)) as X2dKnown;
-const PREORDER = observe(comboPreorder()) as X2dKnown;
-const SINGLE_ONLY = observe(onlySingleInStock()) as X2dKnown;
-const TIMEOUT: X2dUnknown = {
+const SOLD_OUT = observe(CAPTURED) as VariantKnown;
+const IN_STOCK = observe(comboInStock()) as VariantKnown;
+const OVER_BUDGET = observe(comboInStock(CAPTURED, 150_000)) as VariantKnown;
+const PREORDER = observe(comboPreorder()) as VariantKnown;
+const SINGLE_ONLY = observe(onlySingleInStock()) as VariantKnown;
+const TIMEOUT: StockUnknown = {
   kind: "unknown",
   reason: "timeout",
   detail: "no response within 15000 ms",
 };
 /** The same sold-out page with the announced restock date moved a day earlier. */
-const SOLD_OUT_EARLIER: X2dKnown = {
+const SOLD_OUT_EARLIER: VariantKnown = {
   ...SOLD_OUT,
   restockEtaMs: (SOLD_OUT.restockEtaMs ?? 0) - 24 * 60 * 60_000,
 };
-/** PLA Matte as it was on 2026-12-07: six rolls get 35% off, every colour. */
-const DEAL_ON: FilamentKnown = {
-  kind: "known",
-  dealOn: true,
-  totalSkus: 42,
-  orderableSkus: 31,
-  qualifyingSkus: 31,
-  qualifyingColors: 25,
-  unitPrices: [
-    { unitYen: 1560, listYen: 2400 },
-    { unitYen: 1885, listYen: 2900 },
-  ],
-  mixable: true,
-};
-const DEAL_OFF: FilamentKnown = {
+/** PLA Matte as it was on 2026-12-07: six get 35% off, on everything orderable. */
+const DEAL_ON = observeBambuBulk(PLA_MATTE, PLA_MATTE_URL, SIX_FOR_35) as BulkKnown;
+const DEAL_OFF: BulkKnown = {
   ...DEAL_ON,
   dealOn: false,
   qualifyingSkus: 0,
-  qualifyingColors: 0,
   unitPrices: [],
 };
-/** The options most pure-function tests use: 2-minute interval, no reminders. */
-const PLAIN = { intervalMs: 2 * 60_000, remind: false };
+/** The options most pure-function tests use: 2-minute interval, the Combo's budget. */
+const PLAIN = { intervalMs: 2 * 60_000, remind: false, maxPriceYen: 144_000 };
 
-/** In-memory stand-in for x2d/config and x2d/state. */
-function memoryStore(config: X2dConfigDoc | null = { enabled: true, updatedAt: 0 }) {
+/** The Combo item as first used: budget 144,000 yen, until the sale ends. */
+const COMBO: StockItemDoc = { ...X2D_ITEM, deadlineMs: DEADLINE };
+
+/** In-memory stand-in for stockItems and stockStates. */
+function memoryStore(items: StockItemDoc[]) {
   const store = {
-    config,
-    state: {} as X2dStateDoc,
-    async getConfig() {
-      return store.config;
+    items: new Map(items.map((item) => [item.id, item])),
+    states: new Map<string, StockStateDoc>(),
+    async listEnabled() {
+      return [...store.items.values()].filter((item) => item.enabled);
     },
-    async disable(reason: string) {
-      store.config = { enabled: false, endedReason: reason, updatedAt: 0 };
+    async disable(id: string, reason: string) {
+      const item = store.items.get(id);
+      if (item) {
+        store.items.set(id, { ...item, enabled: false, endedReason: reason });
+      }
+    },
+    async getState(id: string) {
+      return store.states.get(id) ?? {};
     },
     async updateState<T>(
-      update: (state: X2dStateDoc) => { state: X2dStateDoc; result: T }
+      id: string,
+      update: (state: StockStateDoc) => { state: StockStateDoc; result: T }
     ): Promise<T> {
-      const { state, result } = update(store.state);
-      store.state = state;
+      const { state, result } = update(store.states.get(id) ?? {});
+      store.states.set(id, state);
       return result;
     },
   };
-  return store satisfies X2dStore;
+  return store satisfies StockStore;
+}
+
+/** What one tick did to the first item, in the terms the tests speak. */
+interface TickView {
+  outcome: TickResult["outcome"] | ItemOutcome;
+  push?: PushResult;
+  tick: TickResult;
 }
 
 interface Harness {
   store: ReturnType<typeof memoryStore>;
   clock: { now: number };
-  observations: X2dObservation[];
+  /** What each item's page shows on successive checks; the last entry repeats. */
+  script: Map<string, StockObservation[]>;
+  /** Requests made, as item ids, in order. */
+  requests: string[];
   observeCalls: number;
-  /** What the filament page shows on successive checks; the last repeats. */
-  filament: FilamentObservation[];
-  filamentCalls: number;
   /** Network-facing calls in the order they happened. */
   events: string[];
-  /** What each restock message was built from. */
-  contexts: RestockContext[];
+  /** What each notification was built from. */
+  contexts: NotificationContext[];
   pushes: Array<{ userId: string; message: LineMessage; retryKey?: string }>;
-  /** The check time each restock message was built with. */
+  /** The check time each notification was built with. */
   messageTimes: number[];
   /** Result of the next pushes, consumed in order; default "delivered". */
   pushScript: Array<"delivered" | "duplicate" | Error>;
   recipient: string | null;
-  deps: X2dDeps;
+  deps: StockDeps;
+  /** The first item and its state. */
+  readonly item: StockItemDoc;
+  readonly state: StockStateDoc;
   /** Runs one tick at the current time. */
-  tick: () => ReturnType<typeof runX2dCheck>;
+  tick: () => Promise<TickView>;
   /** Advances the clock, then runs one tick. */
-  tickAfter: (ms: number) => ReturnType<typeof runX2dCheck>;
+  tickAfter: (ms: number) => Promise<TickView>;
 }
 
 /**
- * @param observations - What the store shows on successive checks; the last
- *   entry repeats
+ * @param observations - What the first item's page shows on successive checks
+ * @param items - Overrides for the Combo item, a full list of items, or null
+ *   for "nothing registered"
  */
 function harness(
-  observations: X2dObservation[],
-  config?: X2dConfigDoc | null
+  observations: StockObservation[],
+  items: Partial<StockItemDoc> | StockItemDoc[] | null = {}
 ): Harness {
   let keys = 0;
+  const list =
+    items === null ? [] : Array.isArray(items) ? items : [{ ...COMBO, ...items }];
+  const firstId = list[0]?.id ?? "1";
+  const view = async (): Promise<TickView> => {
+    const tick = await runStockTick(h.deps);
+    const first = tick.items.find((result) => result.id === firstId);
+    return {
+      outcome: tick.outcome === "ran" && first ? first.outcome : tick.outcome,
+      push: first?.push,
+      tick,
+    };
+  };
   const h: Harness = {
-    store: memoryStore(config),
+    store: memoryStore(list),
     clock: { now: START },
-    observations,
+    script: new Map([[firstId, observations]]),
+    requests: [],
     observeCalls: 0,
-    filament: [DEAL_ON],
-    filamentCalls: 0,
     events: [],
     contexts: [],
     pushes: [],
     messageTimes: [],
     pushScript: [],
     recipient: "U-test",
-    deps: undefined as unknown as X2dDeps,
-    tick: () => runX2dCheck(h.deps),
+    deps: undefined as unknown as StockDeps,
+    get item() {
+      return h.store.items.get(firstId) as StockItemDoc;
+    },
+    get state() {
+      return h.store.states.get(firstId) ?? {};
+    },
+    tick: view,
     tickAfter: (ms) => {
       h.clock.now += ms;
-      return runX2dCheck(h.deps);
+      return view();
     },
   };
   h.deps = {
     now: () => h.clock.now,
     store: h.store,
-    observe: async () => {
-      const index = Math.min(h.observeCalls, h.observations.length - 1);
+    observe: async (item) => {
+      const script = h.script.get(item.id) ?? [TIMEOUT];
+      const seen = h.requests.filter((id) => id === item.id).length;
+      h.requests.push(item.id);
       h.observeCalls++;
       h.events.push("observe");
-      return h.observations[index];
-    },
-    observeFilament: async () => {
-      const index = Math.min(h.filamentCalls, h.filament.length - 1);
-      h.filamentCalls++;
-      h.events.push("filament");
-      return h.filament[index];
+      return script[Math.min(seen, script.length - 1)];
     },
     getRecipient: async () => h.recipient,
     push: async (userId, message, retryKey) => {
@@ -183,19 +220,19 @@ function harness(
       }
       return scripted;
     },
-    buildRestockMessage: (observation, context) => {
+    buildNotification: (item, observation, context) => {
       h.messageTimes.push(context.checkedAt);
       h.contexts.push(context);
+      const price = observation.target === "variant" ? observation.priceYen : "-";
       return {
         type: "text",
-        text: `${context.reason}:${observation.availability}:${observation.priceYen}`,
+        text: `${context.reason}:${statusOf(observation)}:${price}`,
       };
     },
-    buildDegradedMessage: (detail) => ({ type: "text", text: `degraded:${detail}` }),
-    buildEtaChangeMessage: (from, to) => ({ type: "text", text: `eta:${from}:${to}` }),
-    buildFilamentChangeMessage: (summary) => ({
+    buildDegradedMessage: (_item, detail) => ({ type: "text", text: `degraded:${detail}` }),
+    buildEtaChangeMessage: (_item, _observation, from, to) => ({
       type: "text",
-      text: `filament:${summary.dealOn ? "on" : "off"}`,
+      text: `eta:${from}:${to}`,
     }),
     newRetryKey: () => `key-${++keys}`,
     log: () => undefined,
@@ -214,7 +251,7 @@ function restockPushes(h: Harness): Harness["pushes"] {
   return h.pushes.filter((push) => push.retryKey !== undefined);
 }
 
-describe("runX2dCheck: when to notify", () => {
+describe("runStockTick: when to notify", () => {
   it("notifies once when the Combo is already orderable on the first check", async () => {
     const h = harness([IN_STOCK]);
     const result = await h.tick();
@@ -222,7 +259,7 @@ describe("runX2dCheck: when to notify", () => {
     expect(result).toMatchObject({ outcome: "checked", push: "delivered" });
     expect(texts(h)).toEqual(["restock:orderable:144000"]);
     expect(h.pushes[0].userId).toBe("U-test");
-    expect(h.store.state.announced).toBe(true);
+    expect(h.state.announced).toBe(true);
   });
 
   it("does not repeat itself while the same stock lasts", async () => {
@@ -241,7 +278,7 @@ describe("runX2dCheck: when to notify", () => {
       await h.tickAfter(2 * MINUTE);
     }
     expect(h.pushes).toHaveLength(0);
-    expect(h.store.state.lastOutcome).toBe("sold_out");
+    expect(h.state.lastOutcome).toBe("sold_out");
   });
 
   it("stays quiet when only the standalone printer is in stock", async () => {
@@ -262,7 +299,7 @@ describe("runX2dCheck: when to notify", () => {
     await h.tick();
     await h.tickAfter(2 * MINUTE);
     expect(texts(h)).toEqual(["restock:orderable:150000"]);
-    expect(h.store.state).toMatchObject({
+    expect(h.state).toMatchObject({
       announced: true,
       announcedWithinBudget: false,
     });
@@ -311,14 +348,14 @@ describe("runX2dCheck: when to notify", () => {
   });
 });
 
-describe("runX2dCheck: LINE delivery", () => {
+describe("runStockTick: LINE delivery", () => {
   it("retries a failed push on the next check with the same retry key", async () => {
     const h = harness([IN_STOCK]);
     h.pushScript = [new Error("LINE push failed: 500 - oops")];
 
     const first = await h.tick();
     expect(first.push).toBe("failed");
-    expect(h.store.state.announced).toBeFalsy();
+    expect(h.state.announced).toBeFalsy();
 
     const second = await h.tickAfter(2 * MINUTE);
     expect(second.push).toBe("delivered");
@@ -327,8 +364,8 @@ describe("runX2dCheck: LINE delivery", () => {
 
     await h.tickAfter(2 * MINUTE);
     expect(h.pushes).toHaveLength(2);
-    expect(h.store.state.announced).toBe(true);
-    expect(h.store.state.pending).toBeUndefined();
+    expect(h.state.announced).toBe(true);
+    expect(h.state.pending).toBeUndefined();
   });
 
   it("resends the identical message on a retry, as LINE's retry key requires", async () => {
@@ -364,7 +401,7 @@ describe("runX2dCheck: LINE delivery", () => {
     }
     expect(h.pushes).toHaveLength(4);
     expect(new Set(h.pushes.map((push) => push.retryKey)).size).toBe(1);
-    expect(h.store.state.announced).toBe(true);
+    expect(h.state.announced).toBe(true);
   });
 
   it("accepts LINE's 'already delivered' answer instead of sending again", async () => {
@@ -375,7 +412,7 @@ describe("runX2dCheck: LINE delivery", () => {
     const second = await h.tickAfter(2 * MINUTE);
 
     expect(second.push).toBe("duplicate");
-    expect(h.store.state.announced).toBe(true);
+    expect(h.state.announced).toBe(true);
     await h.tickAfter(2 * MINUTE);
     expect(h.pushes).toHaveLength(2);
   });
@@ -387,7 +424,7 @@ describe("runX2dCheck: LINE delivery", () => {
     await h.tickAfter(2 * MINUTE);
     await h.tickAfter(2 * MINUTE);
     expect(h.pushes).toHaveLength(1);
-    expect(h.store.state.pending).toBeUndefined();
+    expect(h.state.pending).toBeUndefined();
   });
 
   it("skips the check when nobody is registered", async () => {
@@ -399,7 +436,7 @@ describe("runX2dCheck: LINE delivery", () => {
   });
 });
 
-describe("runX2dCheck: concurrent runs", () => {
+describe("runStockTick: concurrent runs", () => {
   it("lets only one of two simultaneous ticks check and notify", async () => {
     const h = harness([IN_STOCK]);
     const results = await Promise.all([h.tick(), h.tick(), h.tick()]);
@@ -450,16 +487,16 @@ describe("runX2dCheck: concurrent runs", () => {
   });
 
   it("ignores a completion for a notification that was superseded", () => {
-    const state: X2dStateDoc = { announced: false };
+    const state: StockStateDoc = { announced: false };
     expect(
       completeNotification(state, "stale-key", "delivered", true, START).state
     ).toBe(state);
   });
 });
 
-describe("runX2dCheck: schedule, backoff and deadline", () => {
+describe("runStockTick: schedule, backoff and deadline", () => {
   it("checks at the configured interval, not on every tick", async () => {
-    const h = harness([SOLD_OUT], { enabled: true, intervalMinutes: 2, updatedAt: 0 });
+    const h = harness([SOLD_OUT], { intervalMinutes: 2 });
     for (let i = 0; i < 10; i++) {
       await h.tickAfter(MINUTE);
     }
@@ -467,15 +504,15 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
   });
 
   it("does nothing while disabled", async () => {
-    const h = harness([IN_STOCK], { enabled: false, updatedAt: 0 });
-    expect((await h.tick()).outcome).toBe("disabled");
+    const h = harness([IN_STOCK], { enabled: false });
+    expect((await h.tick()).outcome).toBe("idle");
     expect(h.observeCalls).toBe(0);
-    expect(h.store.state).toEqual({});
+    expect(h.state).toEqual({});
   });
 
-  it("does nothing when it has never been configured", async () => {
+  it("does nothing when nothing is registered", async () => {
     const h = harness([IN_STOCK], null);
-    expect((await h.tick()).outcome).toBe("disabled");
+    expect((await h.tick()).outcome).toBe("idle");
     expect(h.observeCalls).toBe(0);
   });
 
@@ -497,8 +534,8 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
     h.clock.now = Date.parse("2026-12-11T00:00:00+09:00");
 
     expect((await h.tick()).outcome).toBe("expired");
-    expect(h.store.config).toMatchObject({ enabled: false, endedReason: "deadline" });
-    expect((await h.tickAfter(MINUTE)).outcome).toBe("disabled");
+    expect(h.item).toMatchObject({ enabled: false, endedReason: "deadline" });
+    expect((await h.tickAfter(MINUTE)).outcome).toBe("idle");
     expect(h.observeCalls).toBe(0);
     expect(h.pushes).toHaveLength(0);
   });
@@ -520,7 +557,7 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
   });
 
   it("honours Retry-After on a rate limit", async () => {
-    const limited: X2dUnknown = {
+    const limited: StockUnknown = {
       kind: "unknown",
       reason: "rate_limited",
       detail: "the store answered 429",
@@ -538,8 +575,8 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
     await h.tick();
     await h.tickAfter(30 * MINUTE);
     await h.tickAfter(30 * MINUTE);
-    expect(h.store.state).toMatchObject({ failureStreak: 0, lastOutcome: "sold_out" });
-    expect(h.store.state.failureSince).toBeUndefined();
+    expect(h.state).toMatchObject({ failureStreak: 0, lastOutcome: "sold_out" });
+    expect(h.state.failureSince).toBeUndefined();
     expect((await h.tickAfter(2 * MINUTE)).outcome).toBe("checked");
   });
 
@@ -547,11 +584,11 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
     const h = harness([SOLD_OUT, TIMEOUT]);
     await h.tick();
     await h.tickAfter(2 * MINUTE);
-    expect(h.store.state).toMatchObject({
+    expect(h.state).toMatchObject({
       lastOutcome: "unknown",
       lastDetail: "timeout: no response within 15000 ms",
       failureStreak: 1,
-      lastKnown: { availability: "sold_out", priceYen: 144_000 },
+      lastKnown: { status: "sold_out", priceYen: 144_000 },
     });
   });
 
@@ -563,7 +600,7 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
     expect(texts(h)).toEqual([
       "degraded:timeout: no response within 15000 ms",
     ]);
-    expect(h.store.state.failureSince).toBeLessThanOrEqual(
+    expect(h.state.failureSince).toBeLessThanOrEqual(
       h.clock.now - DEGRADED_AFTER_MS
     );
   });
@@ -577,8 +614,8 @@ describe("runX2dCheck: schedule, backoff and deadline", () => {
   });
 });
 
-describe("runX2dCheck: reminders (opt-in)", () => {
-  const REMIND: X2dConfigDoc = { enabled: true, remind: true, updatedAt: 0 };
+describe("runStockTick: reminders (opt-in)", () => {
+  const REMIND = { remind: true };
 
   it("sends one message per restock unless reminders are switched on", async () => {
     const h = harness([IN_STOCK]);
@@ -620,7 +657,7 @@ describe("runX2dCheck: reminders (opt-in)", () => {
     await h.tickAfter(3 * MINUTE);
     expect(h.pushes).toHaveLength(2);
 
-    const acknowledged = await h.store.updateState((state) =>
+    const acknowledged = await h.store.updateState("1", (state) =>
       acknowledgeReminder(state, h.clock.now)
     );
     expect(acknowledged).toBe(true);
@@ -629,15 +666,15 @@ describe("runX2dCheck: reminders (opt-in)", () => {
     }
     expect(h.pushes).toHaveLength(2);
     // Nothing left to acknowledge the second time.
-    expect(acknowledgeReminder(h.store.state, h.clock.now).result).toBe(false);
+    expect(acknowledgeReminder(h.state, h.clock.now).result).toBe(false);
   });
 
   it("reminds again for a new restock after an acknowledged one sold out", async () => {
     const h = harness([IN_STOCK, SOLD_OUT, IN_STOCK], REMIND);
     await h.tick();
-    await h.store.updateState((state) => acknowledgeReminder(state, h.clock.now));
+    await h.store.updateState("1", (state) => acknowledgeReminder(state, h.clock.now));
     await h.tickAfter(MINUTE); // sold out
-    expect(h.store.state.reminder).toBeUndefined();
+    expect(h.state.reminder).toBeUndefined();
     for (let minute = 0; minute < 5; minute++) {
       await h.tickAfter(MINUTE);
     }
@@ -675,12 +712,12 @@ describe("runX2dCheck: reminders (opt-in)", () => {
     expect(h.pushes).toHaveLength(3);
     expect(h.pushes[2].retryKey).toBe(h.pushes[1].retryKey);
     expect(h.pushes[2].retryKey).not.toBe(h.pushes[0].retryKey);
-    expect(h.store.state.reminder).toMatchObject({ sent: 1 });
-    expect(h.store.state.announced).toBe(true);
+    expect(h.state.reminder).toMatchObject({ sent: 1 });
+    expect(h.state.announced).toBe(true);
   });
 });
 
-describe("runX2dCheck: restock date heads-up", () => {
+describe("runStockTick: restock date heads-up", () => {
   it("tells the user when the announced restock date moves", async () => {
     const h = harness([SOLD_OUT, SOLD_OUT, SOLD_OUT_EARLIER, SOLD_OUT_EARLIER]);
     for (let i = 0; i < 4; i++) {
@@ -691,7 +728,7 @@ describe("runX2dCheck: restock date heads-up", () => {
     ]);
     // Informational: no idempotency key, and it is not a restock.
     expect(restockPushes(h)).toHaveLength(0);
-    expect(h.store.state.announced).toBe(false);
+    expect(h.state.announced).toBe(false);
   });
 
   it("does not report the date seen on the very first check as a change", async () => {
@@ -713,108 +750,156 @@ describe("runX2dCheck: restock date heads-up", () => {
   });
 });
 
-describe("runX2dCheck: PLA Matte side check", () => {
-  it("sends the restock message before it looks at the filament page", async () => {
-    const h = harness([IN_STOCK]);
-    await h.tick();
-    expect(h.events).toEqual(["observe", "push", "filament"]);
-  });
-
-  it("looks at the filament page at most once in 30 minutes", async () => {
-    const h = harness([SOLD_OUT]);
-    for (let minute = 0; minute < 60; minute++) {
-      await h.tickAfter(MINUTE);
-    }
-    expect(h.filamentCalls).toBe(2);
-    expect(FILAMENT_CHECK_INTERVAL_MS).toBe(30 * MINUTE);
-  });
-
-  it("leaves the filament page alone while the store is failing", async () => {
-    const h = harness([TIMEOUT]);
-    for (let minute = 0; minute < 120; minute++) {
-      await h.tickAfter(MINUTE);
-    }
-    expect(h.filamentCalls).toBe(0);
-  });
-
-  it("stays quiet about the first reading and reports a later change once", async () => {
-    const h = harness([SOLD_OUT]);
-    h.filament = [DEAL_ON, DEAL_ON, DEAL_OFF, DEAL_OFF, DEAL_ON];
-    const seen: string[][] = [];
+describe("runStockTick: a quantity discount", () => {
+  it("notifies once when the discount is on, and again after it was clearly off", async () => {
+    const h = harness([DEAL_ON, DEAL_ON, DEAL_OFF, DEAL_ON, DEAL_ON], [PLA_ITEM]);
     for (let i = 0; i < 5; i++) {
-      await h.tickAfter(30 * MINUTE);
-      seen.push(texts(h));
+      await h.tickAfter(MINUTE);
     }
-    expect(seen[1]).toEqual([]);
-    expect(seen[3]).toEqual(["filament:off"]);
-    expect(seen[4]).toEqual(["filament:off", "filament:on"]);
+    expect(texts(h)).toEqual(["restock:deal_on:-", "restock:deal_on:-"]);
+    expect(h.state.lastKnown).toMatchObject({
+      status: "deal_on",
+      priceYen: null,
+      bulk: { orderableSkus: 31, qualifyingSkus: 31 },
+    });
   });
 
-  it("keeps the last definite reading when the filament page cannot be read", async () => {
-    const h = harness([SOLD_OUT]);
-    h.filament = [DEAL_ON, TIMEOUT, DEAL_ON];
+  it("stays quiet while the discount is off or cannot be read", async () => {
+    const h = harness([DEAL_OFF, TIMEOUT, DEAL_OFF], [PLA_ITEM]);
     for (let i = 0; i < 3; i++) {
       await h.tickAfter(30 * MINUTE);
     }
-    expect(h.pushes).toHaveLength(0);
-    expect(h.store.state.filament?.summary).toMatchObject({ dealOn: true });
-    expect(h.store.state.filament?.lastDetail).toBeUndefined();
-    // And the printer watch itself was not slowed down by the failure.
-    expect(h.store.state.failureStreak).toBe(0);
+    expect(restockPushes(h)).toHaveLength(0);
+    expect(h.state.lastOutcome).toBe("deal_off");
   });
 
-  it("puts the latest filament reading on the restock message", async () => {
-    const h = harness([SOLD_OUT, IN_STOCK]);
+  it("has no price limit: it never counts as over budget", () => {
+    const first = applyObservation({}, DEAL_ON, START, PLAIN, () => "k");
+    expect(first.state.pending?.withinBudget).toBe(true);
+  });
+});
+
+describe("runStockTick: several items", () => {
+  const SECOND: StockItemDoc = {
+    ...COMBO,
+    id: "2",
+    label: "X2D",
+    target: { type: "variant", skuId: "s2", name: "X2D" },
+  };
+  const THIRD: StockItemDoc = { ...SECOND, id: "3" };
+  const FOURTH: StockItemDoc = { ...SECOND, id: "4" };
+
+  it("keeps the items apart: each has its own state and its own notification", async () => {
+    const h = harness([IN_STOCK], [COMBO, PLA_ITEM]);
+    h.script.set("2", [DEAL_OFF, DEAL_ON]);
+    await h.tick();
+    expect(texts(h)).toEqual(["restock:orderable:144000"]);
+    await h.tickAfter(MINUTE);
+    expect(texts(h)).toEqual(["restock:orderable:144000", "restock:deal_on:-"]);
+    expect(h.store.states.get("1")?.announced).toBe(true);
+    expect(h.store.states.get("2")?.announced).toBe(true);
+    expect(h.pushes[0].retryKey).not.toBe(h.pushes[1].retryKey);
+  });
+
+  it("does not let one item's outage slow another down", async () => {
+    const h = harness([TIMEOUT], [COMBO, PLA_ITEM]);
+    h.script.set("2", [DEAL_OFF]);
+    for (let minute = 0; minute < 30; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    const checks = (id: string) => h.requests.filter((item) => item === id).length;
+    expect(checks("2")).toBe(30);
+    expect(checks("1")).toBeLessThan(8);
+  });
+
+  it("only asks about items that are switched on", async () => {
+    const h = harness([SOLD_OUT], [COMBO, { ...PLA_ITEM, enabled: false }]);
+    await h.tick();
+    expect(h.requests).toEqual(["1"]);
+  });
+
+  it("makes a bounded number of requests to one host per tick", async () => {
+    const h = harness([SOLD_OUT], [COMBO, SECOND, THIRD, FOURTH]);
+    for (const id of ["2", "3", "4"]) {
+      h.script.set(id, [SOLD_OUT]);
+    }
+    const first = await h.tick();
+    expect(h.requests).toHaveLength(MAX_FETCHES_PER_HOST_PER_TICK);
+    expect(first.tick.items.map((item) => item.outcome)).toEqual([
+      "checked",
+      "checked",
+      "deferred",
+      "deferred",
+    ]);
+    expect(MAX_FETCHES_PER_HOST_PER_TICK).toBeLessThanOrEqual(MAX_FETCHES_PER_TICK);
+  });
+
+  it("serves the items that had to wait first on the next tick", async () => {
+    const h = harness([SOLD_OUT], [COMBO, SECOND, THIRD, FOURTH]);
+    for (const id of ["2", "3", "4"]) {
+      h.script.set(id, [SOLD_OUT]);
+    }
     await h.tick();
     await h.tickAfter(MINUTE);
-    expect(h.contexts).toHaveLength(1);
-    expect(h.contexts[0].filament).toMatchObject({
-      dealOn: true,
-      qualifyingColors: 25,
-      at: START,
-    });
+    expect(h.requests).toEqual(["1", "2", "3", "4"]);
+    // Over time everyone is checked equally often.
+    for (let minute = 0; minute < 58; minute++) {
+      await h.tickAfter(MINUTE);
+    }
+    const counts = ["1", "2", "3", "4"].map(
+      (id) => h.requests.filter((item) => item === id).length
+    );
+    expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(1);
+    expect(h.requests).toHaveLength(60 * MAX_FETCHES_PER_HOST_PER_TICK);
   });
 
-  it("records an unknown reading without inventing a change", () => {
-    const first = applyFilamentObservation({}, DEAL_ON, START);
-    expect(first.result).toBeNull();
-    const failed = applyFilamentObservation(first.state, TIMEOUT, START + MINUTE);
-    expect(failed.result).toBeNull();
-    expect(failed.state.filament).toMatchObject({
-      checkedAt: START + MINUTE,
-      lastDetail: "timeout: no response within 15000 ms",
-      summary: { dealOn: true, at: START },
-    });
+  it("switches off only the item whose deadline has passed", async () => {
+    const h = harness([SOLD_OUT], [COMBO, { ...PLA_ITEM }]);
+    h.script.set("2", [DEAL_OFF]);
+    h.clock.now = DEADLINE;
+    const result = await h.tick();
+    expect(result.tick.items).toMatchObject([
+      { id: "1", outcome: "expired" },
+      { id: "2", outcome: "checked" },
+    ]);
+    expect(h.requests).toEqual(["2"]);
+    expect(h.store.items.get("1")).toMatchObject({ enabled: false, endedReason: "deadline" });
+    expect(h.store.items.get("2")?.enabled).toBe(true);
+  });
+
+  it("watches without a deadline for as long as it is switched on", async () => {
+    const h = harness([SOLD_OUT], [{ ...COMBO, deadlineMs: undefined }]);
+    h.clock.now = DEADLINE + 365 * 24 * 60 * MINUTE;
+    expect((await h.tick()).outcome).toBe("checked");
   });
 });
 
 describe("load on the store", () => {
-  it("makes at most one product-page request a minute, whatever the stock", async () => {
+  it("checks an item at most once a minute, whatever the stock", async () => {
     for (const observations of [[SOLD_OUT], [IN_STOCK], [TIMEOUT]]) {
-      const h = harness(observations, { enabled: true, remind: true, updatedAt: 0 });
+      const h = harness(observations, { remind: true });
       // Ticks arriving twice as often as scheduled must not double the load.
       for (let i = 0; i < 240; i++) {
         await h.tickAfter(MINUTE / 2);
       }
       expect(h.observeCalls).toBeLessThanOrEqual(120);
-      expect(h.filamentCalls).toBeLessThanOrEqual(4);
     }
   });
 
-  it("answers repeated on-demand checks from LINE at most once per cooldown", () => {
-    const first = claimManualCheck({}, START);
+  it("answers repeated on-demand requests from LINE at most once per cooldown", () => {
+    const first = claimManualFetch({}, START);
     expect(first.result).toBe(true);
-    const again = claimManualCheck(first.state, START + 5_000);
+    const again = claimManualFetch(first.state, START + 5_000);
     expect(again.result).toBe(false);
     expect(
-      claimManualCheck(first.state, START + MANUAL_CHECK_COOLDOWN_MS).result
+      claimManualFetch(first.state, START + MANUAL_FETCH_COOLDOWN_MS).result
     ).toBe(true);
   });
 });
 
 describe("pure helpers", () => {
   it("claimTick refuses a tick before nextCheckAt, with slack for jitter", () => {
-    const state: X2dStateDoc = { nextCheckAt: START + 2 * MINUTE };
+    const state: StockStateDoc = { nextCheckAt: START + 2 * MINUTE };
     expect(claimTick(state, START + MINUTE, 2 * MINUTE).result).toBe(false);
     // 5 s early is scheduler jitter, not a different tick.
     const claimed = claimTick(state, START + 2 * MINUTE - 5_000, 2 * MINUTE);
@@ -829,16 +914,16 @@ describe("pure helpers", () => {
     expect(backoffMs(1, MINUTE, 45 * MINUTE)).toBe(45 * MINUTE);
   });
 
-  it("clampX2dInterval keeps the interval between 1 and 60 minutes", () => {
-    expect(clampX2dInterval(undefined)).toBe(1);
-    expect(clampX2dInterval(0)).toBe(1);
-    expect(clampX2dInterval(1)).toBe(1);
-    expect(clampX2dInterval(999)).toBe(60);
-    expect(clampX2dInterval(NaN)).toBe(1);
+  it("clampStockInterval keeps the interval between 1 and 60 minutes", () => {
+    expect(clampStockInterval(undefined)).toBe(1);
+    expect(clampStockInterval(0)).toBe(1);
+    expect(clampStockInterval(1)).toBe(1);
+    expect(clampStockInterval(999)).toBe(60);
+    expect(clampStockInterval(NaN)).toBe(1);
   });
 
   it("the budget is 144,000 yen inclusive", () => {
-    expect(X2D_TARGET.maxPriceYen).toBe(144_000);
+    expect(COMBO.maxPriceYen).toBe(144_000);
     expect(IN_STOCK.priceYen).toBe(144_000);
     const h = applyObservation({}, IN_STOCK, START, PLAIN, () => "k");
     expect(h.state.pending?.withinBudget).toBe(true);
@@ -854,6 +939,5 @@ describe("observations used above", () => {
     expect(OVER_BUDGET.priceYen).toBe(150_000);
     expect(PREORDER.availability).toBe("preorder");
     expect(SINGLE_ONLY.availability).toBe("sold_out");
-    expect(vi.isMockFunction(observe)).toBe(false);
   });
 });

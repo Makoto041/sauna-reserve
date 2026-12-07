@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   MUTATING_COMMANDS,
-  X2D_OWNER_COMMANDS,
+  STOCK_OWNER_COMMANDS,
   parseDate,
   splitPastDates,
   parseMultipleDates,
@@ -224,59 +224,135 @@ describe("MUTATING_COMMANDS", () => {
   });
 });
 
-describe("X2D commands", () => {
+describe("stock watch commands", () => {
   const kind = (text: string) => resolveCommand(text, TODAY).kind;
+  const URL = "https://jp.store.bambulab.com/products/x2d";
 
-  it("shows the status for a bare X2D, in any letter case or width", () => {
-    for (const text of ["X2D", "x2d", "Ｘ２Ｄ", "X2D 状態", "x2d status"]) {
-      expect(kind(text)).toBe("x2dStatus");
+  it("lists the watched items for the bare word, in any width", () => {
+    for (const text of ["入荷", "入荷監視", "在庫監視", "入荷 一覧", "入荷 状態", "restock", "Restock list"]) {
+      expect(kind(text)).toBe("stockList");
     }
   });
 
-  it("starts and stops with or without a space", () => {
-    for (const text of ["X2D 開始", "X2D開始", "x2d on", "X2D　開始", "X2D 監視開始"]) {
-      expect(kind(text)).toBe("x2dStart");
+  it("keeps the old X2D word working as a way in", () => {
+    for (const text of ["X2D", "x2d", "Ｘ２Ｄ", "X2D 状態"]) {
+      expect(kind(text)).toBe("stockList");
     }
-    for (const text of ["X2D 停止", "X2D停止", "x2d off", "x2d stop"]) {
-      expect(kind(text)).toBe("x2dStop");
+    // The old one-item commands have no item number: explain instead of guessing.
+    expect(kind("X2D 開始")).toBe("stockHelp");
+  });
+
+  it("explains itself", () => {
+    for (const text of ["入荷 使い方", "入荷 ヘルプ", "入荷 help", "入荷 ?", "入荷 って何"]) {
+      expect(kind(text)).toBe("stockHelp");
     }
   });
 
-  it("runs a live test", () => {
-    for (const text of ["X2D テスト", "X2Dテスト", "x2d test", "X2D 確認", "X2D 今すぐ確認"]) {
-      expect(kind(text)).toBe("x2dTest");
+  it("looks a product page up, keeping the link exactly as sent", () => {
+    expect(resolveCommand(`入荷 ${URL}`, TODAY)).toEqual({
+      kind: "stockLookup",
+      url: URL,
+      filter: "",
+    });
+    const mixed = "https://jp.store.bambulab.com/products/PLA-Matte?id=AbC";
+    expect(resolveCommand(`入荷\u3000${mixed}\u3000Combo 黒`, TODAY)).toEqual({
+      kind: "stockLookup",
+      url: mixed,
+      filter: "Combo 黒",
+    });
+    // No space after the word is fine too.
+    expect(kind(`入荷${URL}`)).toBe("stockLookup");
+  });
+
+  it("does not treat a bare link as a command", () => {
+    // Sending a link alone must not start a request to anywhere.
+    expect(kind(URL)).toBe("unknown");
+  });
+
+  it("registers a configuration from a listing card's button", () => {
+    expect(resolveCommand(`入荷 追加 ${URL} 43437642645640`, TODAY)).toEqual({
+      kind: "stockAddVariant",
+      url: URL,
+      skuId: "43437642645640",
+    });
+    expect(kind(`入荷 追加 ${URL}`)).toBe("stockHelp");
+    expect(kind(`入荷 追加 ${URL} a/b`)).toBe("stockHelp");
+    expect(kind("入荷 追加 ftp://example.com/x 123")).toBe("stockHelp");
+  });
+
+  it("registers a quantity discount", () => {
+    expect(resolveCommand(`入荷 追加 ${URL} まとめ買い 6 35`, TODAY)).toEqual({
+      kind: "stockAddBulk",
+      url: URL,
+      quantity: 6,
+      percent: 35,
+    });
+    expect(resolveCommand(`入荷 追加 ${URL} まとめ買い 6 35%`, TODAY)).toMatchObject({
+      quantity: 6,
+      percent: 35,
+    });
+    for (const tail of ["1 35", "6 0", "6 96", "6", "x 35", "101 10"]) {
+      expect(kind(`入荷 追加 ${URL} まとめ買い ${tail}`)).toBe("stockHelp");
     }
   });
 
-  it("sets the interval within 1-60 minutes", () => {
-    expect(resolveCommand("X2D 1分", TODAY)).toEqual({ kind: "x2dInterval", minutes: 1 });
-    expect(resolveCommand("X2D 間隔 5", TODAY)).toEqual({ kind: "x2dInterval", minutes: 5 });
-    expect(kind("X2D 0分")).toBe("x2dHelp");
-    expect(kind("X2D 90分")).toBe("x2dHelp");
+  it("addresses one item by its number", () => {
+    expect(resolveCommand("入荷 1", TODAY)).toEqual({ kind: "stockShow", id: "1" });
+    expect(resolveCommand("入荷 #2", TODAY)).toEqual({ kind: "stockShow", id: "2" });
+    expect(resolveCommand("入荷1", TODAY)).toEqual({ kind: "stockShow", id: "1" });
+    expect(resolveCommand("入荷 ０１ 状態", TODAY)).toEqual({ kind: "stockShow", id: "1" });
+    expect(resolveCommand("入荷 1 開始", TODAY)).toEqual({ kind: "stockStart", id: "1" });
+    expect(resolveCommand("入荷 1 停止", TODAY)).toEqual({ kind: "stockStop", id: "1" });
+    expect(resolveCommand("入荷 3 削除", TODAY)).toEqual({ kind: "stockDelete", id: "3" });
+    expect(resolveCommand("入荷 1 テスト", TODAY)).toEqual({ kind: "stockTest", id: "1" });
+    expect(resolveCommand("入荷 1 今すぐ確認", TODAY)).toEqual({ kind: "stockTest", id: "1" });
+    expect(kind("入荷 1 なにか")).toBe("stockHelp");
   });
 
-  it("switches reminders on and off", () => {
-    for (const text of ["X2D 再通知 ON", "x2d 再通知on", "X2D リマインド オン", "Ｘ２Ｄ 再通知 ＯＮ"]) {
-      expect(resolveCommand(text, TODAY)).toEqual({ kind: "x2dRemind", on: true });
-    }
-    for (const text of ["X2D 再通知 OFF", "X2D リマインド オフ", "x2d remind off"]) {
-      expect(resolveCommand(text, TODAY)).toEqual({ kind: "x2dRemind", on: false });
-    }
-    expect(kind("X2D 再通知")).toBe("x2dHelp");
-  });
-
-  it("acknowledges a restock notification", () => {
-    for (const text of ["X2D 了解", "X2D 確認した", "x2d ok"]) {
-      expect(kind(text)).toBe("x2dAck");
-    }
+  it("acknowledges a notification, for one item or for all", () => {
+    expect(resolveCommand("入荷 1 了解", TODAY)).toEqual({ kind: "stockAck", id: "1" });
+    expect(resolveCommand("入荷 了解", TODAY)).toEqual({ kind: "stockAck" });
     // 「確認」 alone still means "check now", not "I have seen it".
-    expect(kind("X2D 確認")).toBe("x2dTest");
+    expect(kind("入荷 1 確認")).toBe("stockTest");
     // And outside the prefix none of this exists.
     expect(kind("了解")).toBe("unknown");
   });
 
-  it("answers anything else after the prefix with the X2D help", () => {
-    expect(kind("X2D って何?")).toBe("x2dHelp");
+  it("sets the interval within 1-60 minutes", () => {
+    expect(resolveCommand("入荷 1 1分", TODAY)).toEqual({ kind: "stockInterval", id: "1", minutes: 1 });
+    expect(resolveCommand("入荷 1 間隔 5", TODAY)).toEqual({ kind: "stockInterval", id: "1", minutes: 5 });
+    expect(kind("入荷 1 0分")).toBe("stockHelp");
+    expect(kind("入荷 1 90分")).toBe("stockHelp");
+  });
+
+  it("switches reminders on and off", () => {
+    for (const text of ["入荷 1 再通知 ON", "入荷 1 再通知on", "入荷 1 リマインド オン", "入荷 １ 再通知 ＯＮ"]) {
+      expect(resolveCommand(text, TODAY)).toEqual({ kind: "stockRemind", id: "1", on: true });
+    }
+    for (const text of ["入荷 1 再通知 OFF", "入荷 1 リマインド オフ"]) {
+      expect(resolveCommand(text, TODAY)).toEqual({ kind: "stockRemind", id: "1", on: false });
+    }
+    expect(kind("入荷 1 再通知")).toBe("stockHelp");
+  });
+
+  it("sets and clears the price limit", () => {
+    for (const text of ["入荷 1 上限 144000", "入荷 1 上限 144,000円", "入荷 1 上限 ¥144,000", "入荷 1 予算 １４４０００"]) {
+      expect(resolveCommand(text, TODAY)).toEqual({ kind: "stockMaxPrice", id: "1", yen: 144_000 });
+    }
+    expect(resolveCommand("入荷 1 上限 なし", TODAY)).toEqual({ kind: "stockMaxPrice", id: "1", yen: null });
+    expect(kind("入荷 1 上限 0")).toBe("stockHelp");
+    expect(kind("入荷 1 上限 安く")).toBe("stockHelp");
+    expect(kind("入荷 1 上限 999999999999")).toBe("stockHelp");
+  });
+
+  it("sets and clears the deadline, refusing dates already past", () => {
+    expect(resolveCommand("入荷 1 期限 12/10", TODAY)).toEqual({
+      kind: "stockDeadline",
+      id: "1",
+      date: "2026-12-10",
+    });
+    expect(resolveCommand("入荷 1 期限 なし", TODAY)).toEqual({ kind: "stockDeadline", id: "1", date: null });
+    expect(kind("入荷 1 期限 いつか")).toBe("stockHelp");
   });
 
   it("leaves every existing sauna command exactly as it was", () => {
@@ -289,19 +365,29 @@ describe("X2D commands", () => {
     expect(kind("削除")).toBe("delmenu");
     expect(kind("夜間停止")).toBe("night");
     expect(resolveCommand("8/23", TODAY)).toEqual({ kind: "add", dates: ["2026-08-23"] });
-    // Text that merely starts with the same letters is not an X2D command.
+    // Text that merely starts with the same letters is not a stock command.
     expect(kind("x2dx")).toBe("unknown");
+    expect(kind("restocked")).toBe("unknown");
   });
 
   it("reserves changes and live fetches for the registered user", () => {
-    expect([...X2D_OWNER_COMMANDS].sort()).toEqual([
-      "x2dAck",
-      "x2dInterval",
-      "x2dRemind",
-      "x2dStart",
-      "x2dStop",
-      "x2dTest",
+    expect([...STOCK_OWNER_COMMANDS].sort()).toEqual([
+      "stockAck",
+      "stockAddBulk",
+      "stockAddVariant",
+      "stockDeadline",
+      "stockDelete",
+      "stockInterval",
+      "stockLookup",
+      "stockMaxPrice",
+      "stockRemind",
+      "stockStart",
+      "stockStop",
+      "stockTest",
     ]);
-    expect(X2D_OWNER_COMMANDS.has("x2dStatus")).toBe(false);
+    // Reading the list sends nothing to the store and changes nothing.
+    for (const open of ["stockList", "stockShow", "stockHelp"]) {
+      expect(STOCK_OWNER_COMMANDS.has(open as never)).toBe(false);
+    }
   });
 });

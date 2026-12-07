@@ -1,14 +1,14 @@
 /**
- * X2D Combo restock scheduler.
+ * Stock watch scheduler.
  *
  * A separate function from `watchScheduler` on purpose: the sauna watch may be
  * switched off or in its night pause, and neither may stop this one. It ticks
- * every minute and decides from `x2d/config` / `x2d/state` whether a check is
- * due. Outside the monitoring period it costs one document read per tick.
+ * every minute and decides, item by item, whether a check is due. With nothing
+ * switched on it costs one query per tick.
  *
- * The one-minute schedule is also the ceiling on how often the store is asked:
- * a tick makes at most one request for the product page (plus, twice an hour,
- * one for the filament page) and never retries within the tick.
+ * The one-minute schedule is also the ceiling on how often a store is asked:
+ * an item is checked at most once per tick, a tick makes a bounded number of
+ * requests (see stockWatch.ts) and never retries within the tick.
  */
 
 import { randomUUID } from "node:crypto";
@@ -17,46 +17,44 @@ import { defineSecret } from "firebase-functions/params";
 import { logger } from "firebase-functions/v2";
 import {
   LineApiError,
-  fetchFilamentObservation,
-  fetchX2dObservation,
-  firestoreX2dStore,
+  fetchStockObservation,
+  firestoreStockStore,
   getLineTarget,
   pushMessage,
-  runX2dCheck,
-  x2dDegradedMessage,
-  x2dEtaChangeMessage,
-  x2dFilamentChangeMessage,
-  x2dRestockMessage,
+  runStockTick,
+  stockDegradedMessage,
+  stockEtaChangeMessage,
+  stockNotification,
 } from "../lib/index.js";
 
 // The same secret the sauna watch uses; nothing new to configure.
 const lineChannelAccessToken = defineSecret("LINE_CHANNEL_ACCESS_TOKEN");
 
-export const x2dScheduler = onSchedule(
+export const stockScheduler = onSchedule(
   {
     schedule: "every 1 minutes",
     timeZone: "Asia/Tokyo",
     secrets: [lineChannelAccessToken],
     region: "asia-northeast1",
-    timeoutSeconds: 60,
+    // Up to three page requests of 15 s each, plus the pushes.
+    timeoutSeconds: 120,
     retryCount: 0,
-    // One instance at a time; the lease in x2d/state covers what this cannot.
+    // One instance at a time; the lease in the item state covers what this cannot.
     maxInstances: 1,
   },
   async () => {
     // A secret that failed to load resolves to "" rather than throwing.
     const accessToken = lineChannelAccessToken.value();
     if (!accessToken) {
-      logger.error("LINE_CHANNEL_ACCESS_TOKEN is not available, skipping X2D check");
+      logger.error("LINE_CHANNEL_ACCESS_TOKEN is not available, skipping stock watch");
       return;
     }
 
     try {
-      await runX2dCheck({
+      await runStockTick({
         now: () => Date.now(),
-        store: firestoreX2dStore(),
-        observe: () => fetchX2dObservation(),
-        observeFilament: () => fetchFilamentObservation(),
+        store: firestoreStockStore(),
+        observe: (item) => fetchStockObservation(item),
         getRecipient: async () => (await getLineTarget())?.userId ?? null,
         push: async (userId, message, retryKey) => {
           try {
@@ -70,16 +68,16 @@ export const x2dScheduler = onSchedule(
             throw err;
           }
         },
-        buildRestockMessage: (observation, { checkedAt, ...options }) =>
-          x2dRestockMessage(observation, checkedAt, options),
-        buildDegradedMessage: x2dDegradedMessage,
-        buildEtaChangeMessage: x2dEtaChangeMessage,
-        buildFilamentChangeMessage: x2dFilamentChangeMessage,
+        buildNotification: (item, observation, { checkedAt, ...options }) =>
+          stockNotification(item, observation, checkedAt, options),
+        buildDegradedMessage: stockDegradedMessage,
+        buildEtaChangeMessage: (item, _observation, from, to, checkedAt) =>
+          stockEtaChangeMessage(item, from, to, checkedAt),
         newRetryKey: randomUUID,
         log: (level, message, data) => logger[level](message, data ?? {}),
       });
     } catch (err) {
-      logger.error("X2D scheduler error", {
+      logger.error("Stock scheduler error", {
         error: err instanceof Error ? err.message : String(err),
       });
       throw err;

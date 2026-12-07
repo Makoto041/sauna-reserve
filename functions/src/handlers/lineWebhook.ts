@@ -41,25 +41,23 @@ import {
   resolveCommand,
   splitPastDates,
   MUTATING_COMMANDS,
-  X2D_OWNER_COMMANDS,
   MIN_INTERVAL_MINUTES,
   MAX_INTERVAL_MINUTES,
-  X2D_TARGET,
-  describeObservation,
-  fetchX2dObservation,
-  getX2dConfig,
-  getX2dState,
-  setX2dEnabled,
-  setX2dIntervalMinutes,
-  setX2dRemind,
-  updateX2dState,
-  acknowledgeReminder,
-  claimManualCheck,
-  MANUAL_CHECK_COOLDOWN_MS,
-  x2dQuickReply,
-  x2dRestockMessage,
-  x2dStatusMessage,
-  x2dTextReply,
+  STOCK_OWNER_COMMANDS,
+  addStockItem,
+  deleteStockItem,
+  executeStockCommand,
+  fetchProductListing,
+  fetchStockObservation,
+  getStockItem,
+  getStockState,
+  isStockCommand,
+  listStockItems,
+  setStockItemEnabled,
+  updateStockItem,
+  updateStockMeta,
+  updateStockState,
+  type StockCommandDeps,
   type Command,
 } from "../lib/index.js";
 
@@ -84,10 +82,22 @@ async function buildStatusMessage(): Promise<LineMessage> {
   });
 }
 
-async function buildX2dStatusMessage(): Promise<LineMessage> {
-  const [config, state] = await Promise.all([getX2dConfig(), getX2dState()]);
-  return x2dStatusMessage(config, state, Date.now());
-}
+/** The stock-watch commands, wired to Firestore and the stores. */
+const stockCommandDeps: StockCommandDeps = {
+  now: () => Date.now(),
+  listItems: listStockItems,
+  getItem: getStockItem,
+  addItem: addStockItem,
+  updateItem: updateStockItem,
+  setItemEnabled: setStockItemEnabled,
+  deleteItem: deleteStockItem,
+  getState: getStockState,
+  updateState: updateStockState,
+  updateMeta: updateStockMeta,
+  fetchListing: (adapter, url) => fetchProductListing(adapter, url),
+  fetchObservation: (item) => fetchStockObservation(item),
+  log: (message, data) => logger.info(message, data ?? {}),
+};
 
 /** Runs a command and returns the messages to reply with. */
 async function execute(
@@ -97,7 +107,7 @@ async function execute(
 ): Promise<LineMessage[]> {
   if (
     MUTATING_COMMANDS.has(command.kind) ||
-    X2D_OWNER_COMMANDS.has(command.kind)
+    STOCK_OWNER_COMMANDS.has(command.kind)
   ) {
     const owner = await getLineTarget();
     if (owner?.userId && owner.userId !== userId) {
@@ -116,6 +126,12 @@ async function execute(
         ),
       ];
     }
+  }
+
+  // The stock watch reads and writes its own documents only, so the sauna
+  // settings below are never affected by these.
+  if (isStockCommand(command)) {
+    return executeStockCommand(command, stockCommandDeps);
   }
 
   switch (command.kind) {
@@ -291,116 +307,6 @@ async function execute(
         ),
       ];
     }
-
-    /* -------------------------------------------------------------- *
-     * X2D Combo restock watch. Reads and writes x2d/* only, so the
-     * sauna settings above are never affected by these.
-     * -------------------------------------------------------------- */
-
-    case "x2dStatus":
-      return [await buildX2dStatusMessage()];
-
-    case "x2dStart": {
-      if (Date.now() >= X2D_TARGET.deadlineMs) {
-        return [
-          x2dTextReply(
-            "X2Dの監視期間（セール終了まで）は過ぎているため、開始できません。",
-            false
-          ),
-        ];
-      }
-      await setX2dEnabled(true);
-      logger.info("X2D monitoring enabled");
-      return [await buildX2dStatusMessage()];
-    }
-
-    case "x2dStop": {
-      await setX2dEnabled(false);
-      logger.info("X2D monitoring disabled");
-      return [await buildX2dStatusMessage()];
-    }
-
-    case "x2dInterval": {
-      await setX2dIntervalMinutes(command.minutes);
-      logger.info("X2D interval updated", { minutes: command.minutes });
-      return [await buildX2dStatusMessage()];
-    }
-
-    case "x2dRemind": {
-      await setX2dRemind(command.on);
-      logger.info("X2D reminders updated", { on: command.on });
-      return [await buildX2dStatusMessage()];
-    }
-
-    case "x2dAck": {
-      const acknowledged = await updateX2dState((state) =>
-        acknowledgeReminder(state, Date.now())
-      );
-      const config = await getX2dConfig();
-      return [
-        x2dTextReply(
-          acknowledged
-            ? "確認済みにしました。この入荷についての再通知は止めます。\n次に売り切れ→再入荷したときは、あらためて通知します。"
-            : "いま再通知の対象になっている入荷通知はありません。",
-          config?.enabled ?? false
-        ),
-      ];
-    }
-
-    case "x2dTest": {
-      // Reads the store right now and shows the result with the real link.
-      // Nothing about the watch is changed, so this cannot use up the real
-      // notification. Each use is one request to the store, so taps in quick
-      // succession are answered from what is already known instead.
-      const allowed = await updateX2dState((state) =>
-        claimManualCheck(state, Date.now())
-      );
-      const [config, state] = await Promise.all([getX2dConfig(), getX2dState()]);
-      const enabled = config?.enabled ?? false;
-      if (!allowed) {
-        return [
-          x2dTextReply(
-            `直前に確認したばかりです。ストアへの負荷を抑えるため、${MANUAL_CHECK_COOLDOWN_MS / 1000}秒ほど空けてからもう一度お試しください。`,
-            enabled
-          ),
-          x2dStatusMessage(config, state, Date.now()),
-        ];
-      }
-      const observation = await fetchX2dObservation();
-      const summary = x2dTextReply(
-        `【X2D テスト】いまの公式ページの判定:\n${describeObservation(observation)}`,
-        enabled
-      );
-      if (observation.kind !== "known") {
-        return [summary];
-      }
-      // LINE only shows the quick replies of the last message.
-      return [
-        summary,
-        {
-          ...x2dRestockMessage(observation, Date.now(), {
-            test: true,
-            filament: state?.filament?.summary ?? null,
-          }),
-          quickReply: x2dQuickReply(enabled),
-        },
-      ];
-    }
-
-    case "x2dHelp":
-      return [
-        x2dTextReply(
-          "X2D監視は、下のカードのボタンで操作できます。文字で送る場合:\n" +
-            "「X2D」操作カードを表示\n" +
-            "「X2D 開始」「X2D 停止」\n" +
-            "「X2D テスト」いまの判定と通知の見本\n" +
-            `「X2D 1分」確認間隔（${MIN_INTERVAL_MINUTES}〜${MAX_INTERVAL_MINUTES}分）\n` +
-            "「X2D 再通知 ON」「X2D 再通知 OFF」\n" +
-            "「X2D 了解」再通知を止める",
-          false
-        ),
-        await buildX2dStatusMessage(),
-      ];
 
     case "unknown": {
       // Someone who types something unexpected is usually lost rather than
